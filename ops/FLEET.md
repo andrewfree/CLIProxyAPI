@@ -588,11 +588,12 @@ to Mint over the existing tailnet SSH connection to record what Mint saw.
 Mint serves this check on demand. The M5 owns alerting, so a Mint timer
 would repeat the freshness calculation without adding a delivery path.
 
-After more than 20 awake minutes of failed Mint checks, the M5 judges
-snapshot age locally. A stale snapshot triggers a text with its age and the
-Mint failure. A missing or invalid snapshot uses the last readable timestamp.
-If there has never been a readable snapshot, the relay waits 20 minutes
-from its first check before alerting.
+When Mint cannot confirm a snapshot, the M5 judges its age locally using
+the same 20-minute threshold. A stale snapshot triggers a text with its age
+and the Mint failure. A missing or invalid snapshot uses the last readable
+timestamp, or the first check time if none exists. The M5 must also have
+been awake for more than 20 minutes. The relay holds alerts while it cannot
+read the current wake time.
 
 The snapshot timestamp identifies an alert episode. The relay persists each
 attempt before sending and stops after an acknowledgment or two attempts

@@ -178,17 +178,15 @@ def check_heartbeat(runtime, now):
         if not 0 < awake <= now:
             raise ValueError("Invalid Mac wake time")
     except SSH_ERRORS:
-        report_failure("Fleet heartbeat cannot read Mac wake time. Using the relay poll interval.")
-        awake = watch.get("awake_since", now)
-        if not 0 <= now - watch.get("polled_at", now) <= 2 * POLL_INTERVAL:
-            awake = now
+        report_failure("Fleet heartbeat cannot read Mac wake time. Holding alerts until it can verify wake time.")
+        awake = None
 
     watch.update(checked_at=snapshot, awake_since=awake, polled_at=now)
     try:
         status = ask_mint(snapshot, now)
     except SSH_ERRORS as error:
         status = None
-        peer_since = max(watch.setdefault("peer_failed_at", now), awake)
+        peer_since = max(watch.setdefault("peer_failed_at", now), awake or now)
         # Wall clock corrections or overnight sleep cannot age a Mint failure.
         if peer_since > now:
             peer_since = now
@@ -202,11 +200,13 @@ def check_heartbeat(runtime, now):
         watch.pop("peer_warned", None)
     write_state(watch_path, watch)
 
+    if awake is None:
+        return 1
     age = now - (snapshot or first_seen)
     if now - max(snapshot or first_seen, awake) <= MAX_AGE:
         return int(status is None)
-    if status == "fresh" or (status is None and now - peer_since <= MAX_AGE):
-        return int(status is None)
+    if status == "fresh":
+        return 0
 
     episode = str(snapshot) if snapshot is not None else f"missing-{first_seen}"
     key = f"cliproxy-fleet-heartbeat-{episode}"

@@ -31,7 +31,7 @@ class FleetHeartbeatTests(unittest.TestCase):
         self.now = NOW
         self.awake = NOW - 3600
         self.patch(heartbeat.time, "time", side_effect=lambda: self.now)
-        self.patch(heartbeat, "awake_since", side_effect=lambda: self.awake)
+        self.read_awake = self.patch(heartbeat, "awake_since", side_effect=lambda: self.awake)
         self.patch(sys, "stderr", new=StringIO())
         self.desktop = self.patch(heartbeat.subprocess, "run", return_value=None)
         self.exchange = self.patch(heartbeat, "ask_mint", side_effect=self.mint_exchange)
@@ -153,19 +153,19 @@ with patch.dict(relay.__globals__, {"awake_since": lambda: now - 3600,
         self.assertEqual(heartbeat.relay(self.mac), 0)
         self.send.assert_called_once()
 
-    def test_prolonged_mint_failure_uses_local_age_and_alerts_once(self):
-        self.write_snapshot(OLD)
+    def test_mint_failure_uses_local_age_without_waiting_another_twenty_minutes(self):
+        self.write_snapshot(NOW - heartbeat.MAX_AGE + 60)
         self.exchange.side_effect = subprocess.TimeoutExpired("ssh", 15)
-        self.assertEqual(heartbeat.relay(self.mac), 1)
-        self.now += heartbeat.MAX_AGE
         self.assertEqual(heartbeat.relay(self.mac), 1)
         self.send.assert_not_called()
 
-        self.now += 1
-        self.assertEqual(heartbeat.relay(self.mac), 1)
+        self.now += 61
         self.assertEqual(heartbeat.relay(self.mac), 1)
         self.send.assert_called_once()
-        self.assertIn("40 minutes old", self.send.call_args.args[0])
+        self.now += heartbeat.MAX_AGE
+        self.assertEqual(heartbeat.relay(self.mac), 1)
+        self.send.assert_called_once()
+        self.assertIn("20 minutes old", self.send.call_args.args[0])
         self.assertIn("could not reach or validate its Mint peer", self.send.call_args.args[0])
         self.assertIn("could not sync with Mint", sys.stderr.getvalue())
         self.desktop.assert_called_once()
@@ -173,6 +173,22 @@ with patch.dict(relay.__globals__, {"awake_since": lambda: now - 3600,
         self.exchange.side_effect = self.mint_exchange
         self.assertEqual(heartbeat.relay(self.mac), 0)
         self.send.assert_not_called()
+
+    def test_relay_suppresses_alert_when_current_wake_time_is_unknown(self):
+        self.write_snapshot(NOW - heartbeat.MAX_AGE + 60)
+        self.assertEqual(heartbeat.relay(self.mac), 0)
+        self.now += heartbeat.POLL_INTERVAL
+        self.read_awake.side_effect = ValueError("Missing Mac wake time")
+        self.assertEqual(heartbeat.relay(self.mac), 1)
+        self.send.assert_not_called()
+
+        self.awake = self.now - 30
+        self.read_awake.side_effect = lambda: self.awake
+        self.assertEqual(heartbeat.relay(self.mac), 0)
+        self.send.assert_not_called()
+        self.now = self.awake + heartbeat.MAX_AGE + 1
+        self.assertEqual(heartbeat.relay(self.mac), 0)
+        self.send.assert_called_once()
 
     def test_mint_clock_skew_and_corrupt_reply_use_local_age(self):
         self.write_snapshot(OLD)
