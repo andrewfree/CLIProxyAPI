@@ -35,7 +35,7 @@ class FleetHeartbeatTests(unittest.TestCase):
         self.patch(sys, "stderr", new=StringIO())
         self.desktop = self.patch(heartbeat.subprocess, "run", return_value=None)
         self.exchange = self.patch(heartbeat, "ask_mint", side_effect=self.mint_exchange)
-        self.send = self.patch(heartbeat, "post_text", return_value=True)
+        self.send = self.patch(heartbeat, "post_text", return_value=heartbeat.TextResult.ACKNOWLEDGED)
 
     def patch(self, obj, name, **options):
         patcher = patch.object(obj, name, **options)
@@ -97,20 +97,17 @@ with patch.dict(relay.__globals__, {"awake_since": lambda: now - 3600,
         self.assertEqual(self.send.call_count, 2)
         self.assertNotEqual(self.send.call_args_list[0].args[1], self.send.call_args_list[1].args[1])
 
-    def test_interrupted_and_failed_attempts_retry_the_same_request_until_acknowledged(self):
+    def test_interrupted_attempt_retries_the_same_request_once(self):
         self.write_snapshot(OLD)
-        self.send.side_effect = [KeyboardInterrupt, False, True]
+        self.send.side_effect = [KeyboardInterrupt, heartbeat.TextResult.ACKNOWLEDGED]
         with self.assertRaises(KeyboardInterrupt):
             heartbeat.relay(self.mac)
         self.assertEqual(heartbeat.read_state(self.receipt, {})["status"], "pending")
         self.now += heartbeat.POLL_INTERVAL
-        self.assertEqual(heartbeat.relay(self.mac), 1)
-        self.desktop.assert_called_once()
-        self.now += heartbeat.POLL_INTERVAL
         self.assertEqual(heartbeat.relay(self.mac), 0)
         self.assertEqual(heartbeat.relay(self.mac), 0)
-        self.assertEqual(self.send.call_count, 3)
-        self.assertEqual(self.send.call_args_list, [self.send.call_args] * 3)
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.send.call_args_list, [self.send.call_args] * 2)
         self.assertEqual(heartbeat.read_state(self.receipt, {})["status"], "acknowledged")
 
     def test_legacy_attempting_receipt_does_not_suppress_a_stale_alert(self):
@@ -118,6 +115,30 @@ with patch.dict(relay.__globals__, {"awake_since": lambda: now - 3600,
         self.write_snapshot(OLD)
         self.assertEqual(heartbeat.relay(self.mac), 0)
         self.send.assert_called_once()
+
+    def test_lost_text_acknowledgment_stops_after_two_attempts(self):
+        self.write_snapshot(OLD)
+        self.send.return_value = heartbeat.TextResult.UNKNOWN
+
+        for _ in range(5):
+            self.assertEqual(heartbeat.relay(self.mac), 1)
+            self.now += heartbeat.POLL_INTERVAL
+
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.send.call_args_list[0], self.send.call_args_list[1])
+        self.desktop.assert_called_once()
+
+    def test_connection_failures_leave_both_send_attempts_available(self):
+        self.write_snapshot(OLD)
+        self.send.side_effect = [heartbeat.TextResult.UNSENT] * 3 + [
+            heartbeat.TextResult.UNKNOWN, heartbeat.TextResult.ACKNOWLEDGED,
+        ]
+
+        for _ in range(4):
+            self.assertEqual(heartbeat.relay(self.mac), 1)
+            self.now += heartbeat.POLL_INTERVAL
+        self.assertEqual(heartbeat.relay(self.mac), 0)
+        self.assertEqual(self.send.call_count, 5)
 
     def test_relay_ignores_presleep_age_until_the_monitor_has_time_to_write(self):
         self.write_snapshot(OLD - 3600)
@@ -183,12 +204,13 @@ with patch.dict(relay.__globals__, {"awake_since": lambda: now - 3600,
             accepted.status = 200
             refused = BytesIO(b'{"ok":false}')
             refused.status = 200
-            connection.request.side_effect = [ConnectionRefusedError, None, None, None]
+            connection.connect.side_effect = [ConnectionRefusedError, None, None, None]
             connection.getresponse.side_effect = [refused, accepted, TimeoutError]
-            self.assertFalse(heartbeat.post_text("alert", "episode-key"))
-            self.assertFalse(heartbeat.post_text("alert", "episode-key"))
-            self.assertTrue(heartbeat.post_text("alert", "episode-key"))
-            self.assertFalse(heartbeat.post_text("alert", "episode-key"))
+            self.assertIs(heartbeat.post_text("alert", "episode-key"), heartbeat.TextResult.UNSENT)
+            connection.request.assert_not_called()
+            self.assertIs(heartbeat.post_text("alert", "episode-key"), heartbeat.TextResult.UNKNOWN)
+            self.assertIs(heartbeat.post_text("alert", "episode-key"), heartbeat.TextResult.ACKNOWLEDGED)
+            self.assertIs(heartbeat.post_text("alert", "episode-key"), heartbeat.TextResult.UNKNOWN)
             connection.request.assert_called_with(
                 "POST", "/text", '{"text": "alert"}',
                 {"Content-Type": "application/json", "Idempotency-Key": "episode-key"},

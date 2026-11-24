@@ -594,14 +594,13 @@ Mint failure. A missing or invalid snapshot uses the last readable timestamp.
 If there has never been a readable snapshot, the relay waits 20 minutes
 from its first check before alerting.
 
-The snapshot timestamp identifies an alert episode. The relay persists
-Text Me's acknowledgment and skips further sends for that episode. While
-the same snapshot remains stale, it retries requests that lack an
-acknowledgment with the same idempotency key and text. The current Text Me
-server ignores idempotency keys. If it sends a text and the response is lost,
-the retry can send a duplicate. Text Me must honor the key and return a
-durable acknowledgment to close this gap. Sending requires an awake M5
-and a reachable Text Me service.
+The snapshot timestamp identifies an alert episode. The relay persists each
+attempt before sending and stops after an acknowledgment or two attempts
+that could have sent a text. A failed connection before the request leaves
+the send budget available while the snapshot remains stale. Both sends use
+the same text and idempotency key. Text Me currently ignores that key, so a
+lost acknowledgment can still produce one duplicate. Sending requires an
+awake M5 and a reachable Text Me service.
 
 The M5 relay logs failed checks and delivery attempts to
 `~/Library/Logs/cliproxy-fleet-heartbeat.log`. It also asks macOS Notification

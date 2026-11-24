@@ -3,6 +3,7 @@
 
 import argparse
 from datetime import datetime
+from enum import Enum
 import fcntl
 import http.client
 import json
@@ -16,11 +17,18 @@ import time
 
 MAX_AGE = 20 * 60
 POLL_INTERVAL = 300
+MAX_TEXT_ATTEMPTS = 2
 MINT = "olerever@mint"
 MINT_SCRIPT = "/usr/bin/python3 -I -B ~/.local/lib/cliproxy-fleet-heartbeat/fleet_heartbeat.py"
 MINT_STATE = "~/.local/state/cliproxy-fleet-heartbeat"
 STATE_ERRORS = (OSError, ValueError, RecursionError)
 SSH_ERRORS = (*STATE_ERRORS, subprocess.SubprocessError)
+
+
+class TextResult(Enum):
+    ACKNOWLEDGED = "acknowledged"
+    UNSENT = "unsent"
+    UNKNOWN = "unknown"
 
 
 def read_state(path, default):
@@ -117,17 +125,22 @@ def awake_since():
 def post_text(message, key):
     connection = http.client.HTTPConnection("127.0.0.1", 8787, timeout=10)
     try:
+        try:
+            connection.connect()
+        except OSError:
+            return TextResult.UNSENT
         connection.request("POST", "/text", json.dumps({"text": message}),
                            {"Content-Type": "application/json", "Idempotency-Key": key})
         response = connection.getresponse()
         if response.status == 200:
             result = json.load(response)
-            return isinstance(result, dict) and result.get("ok") is True
+            if isinstance(result, dict) and result.get("ok") is True:
+                return TextResult.ACKNOWLEDGED
     except (*STATE_ERRORS, http.client.HTTPException):
         pass
     finally:
         connection.close()
-    return False
+    return TextResult.UNKNOWN
 
 
 def report_failure(message, *, desktop=False):
@@ -198,17 +211,43 @@ def check_heartbeat(runtime, now):
     episode = str(snapshot) if snapshot is not None else f"missing-{first_seen}"
     key = f"cliproxy-fleet-heartbeat-{episode}"
     receipt = read_state(receipt_path, {})
-    if receipt.get("episode") == episode and receipt.get("status") == "acknowledged":
-        return int(status is None)
+    if receipt.get("episode") == episode:
+        if receipt.get("status") == "acknowledged":
+            return int(status is None)
+        if receipt.get("status") == "exhausted":
+            return 1
     if receipt.get("episode") != episode or "message" not in receipt:
         age_text = f"The last monitor snapshot is {age // 60} minutes old." if snapshot else (
             f"No monitor snapshot has been readable for {age // 60} minutes.")
         peer_text = " The heartbeat check could not reach or validate its Mint peer." if status is None else ""
         message = "CLIProxy fleet monitor heartbeat is stale. " + age_text + peer_text
-        receipt = {"episode": episode, "status": "pending", "message": message}
+        receipt = {"episode": episode, "status": "pending", "message": message, "attempts": 0}
+
+    # Older pending receipts may already have sent a text without recording how often.
+    attempts = receipt.get("attempts", MAX_TEXT_ATTEMPTS)
+    if type(attempts) is not int or not 0 <= attempts <= MAX_TEXT_ATTEMPTS:
+        raise ValueError("Invalid heartbeat delivery attempt count")
+    if attempts == MAX_TEXT_ATTEMPTS:
+        receipt["status"] = "exhausted"
         write_state(receipt_path, receipt)
-    if not post_text(receipt["message"], key):
-        if report_failure("Fleet heartbeat has no Text Me acknowledgment. The relay will retry.",
+        report_failure("Fleet heartbeat Text Me attempt budget is exhausted.", desktop=not receipt.get("text_warned"))
+        return 1
+
+    # Reserve before sending so a crash after the POST cannot reset the retry budget.
+    receipt["attempts"] = attempts + 1
+    write_state(receipt_path, receipt)
+    result = post_text(receipt["message"], key)
+    if result is not TextResult.ACKNOWLEDGED:
+        if result is TextResult.UNSENT:
+            receipt["attempts"] = attempts
+            message = "Fleet heartbeat could not connect to Text Me. The relay will retry."
+        elif receipt["attempts"] == MAX_TEXT_ATTEMPTS:
+            receipt["status"] = "exhausted"
+            message = "Fleet heartbeat has no Text Me acknowledgment. The relay will stop retrying this episode."
+        else:
+            message = "Fleet heartbeat has no Text Me acknowledgment. The relay will retry once."
+        write_state(receipt_path, receipt)
+        if report_failure(message,
                           desktop=not receipt.get("text_warned")):
             receipt["text_warned"] = True
             write_state(receipt_path, receipt)
