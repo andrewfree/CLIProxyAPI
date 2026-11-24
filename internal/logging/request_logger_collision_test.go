@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,10 +10,57 @@ import (
 	"testing"
 )
 
-func TestCreateUniqueLogFile_ConcurrentCollisions(t *testing.T) {
+func TestWriteClosedRequestLogPublishesOnlyAfterSuccessfulClose(t *testing.T) {
+	dir := t.TempDir()
+	const filename = "error-v1-responses-closed--2026-11-24T120000-00000000.log"
+	var writer *os.File
+	published, err := writeClosedRequestLog(dir, filename, func(file *os.File) error {
+		writer = file
+		entries, errRead := os.ReadDir(dir)
+		if errRead != nil {
+			return errRead
+		}
+		if len(entries) != 1 || !strings.HasSuffix(entries[0].Name(), ".tmp") {
+			return fmt.Errorf("unexpected entries while writing: %v", entries)
+		}
+		_, errWrite := file.WriteString("complete log")
+		return errWrite
+	})
+	if err != nil || filepath.Base(published) != filename {
+		t.Fatalf("publish = %q, %v, want %q", published, err, filename)
+	}
+	if _, errWrite := writer.WriteString("late append"); !errors.Is(errWrite, os.ErrClosed) {
+		t.Fatalf("late append = %v, want closed file", errWrite)
+	}
+	if data, errRead := os.ReadFile(published); errRead != nil || string(data) != "complete log" {
+		t.Fatalf("published content = %q, %v", data, errRead)
+	}
+	if entries, errRead := os.ReadDir(dir); errRead != nil || len(entries) != 1 {
+		t.Fatalf("entries after publish = %v, %v", entries, errRead)
+	}
+}
+
+func TestWriteClosedRequestLogKeepsFailedWriteOutOfFinishedLogs(t *testing.T) {
+	dir := t.TempDir()
+	failure := errors.New("fixture write failure")
+	_, err := writeClosedRequestLog(dir, "v1-responses-closed--2026-11-24T120000-00000000.log", func(file *os.File) error {
+		if _, errWrite := file.WriteString("partial log"); errWrite != nil {
+			return errWrite
+		}
+		return failure
+	})
+	if !errors.Is(err, failure) {
+		t.Fatalf("publish = %v, want the injected failure", err)
+	}
+	if entries, errRead := os.ReadDir(dir); errRead != nil || len(entries) != 0 {
+		t.Fatalf("entries after failed write = %v, %v", entries, errRead)
+	}
+}
+
+func TestWriteClosedRequestLogConcurrentCollisions(t *testing.T) {
 	dir := t.TempDir()
 	const workers = 20
-	const filename = "v1_chat_completions-2026-09-23T120000-00000000.log"
+	const filename = "v1_chat_completions-closed--2026-09-23T120000-00000000.log"
 
 	var wg sync.WaitGroup
 	paths := make(chan string, workers)
@@ -23,19 +71,12 @@ func TestCreateUniqueLogFile_ConcurrentCollisions(t *testing.T) {
 		workerID := i
 		go func() {
 			defer wg.Done()
-			f, path, err := createUniqueLogFile(dir, filename)
+			path, err := writeClosedRequestLog(dir, filename, func(file *os.File) error {
+				_, errWrite := fmt.Fprintf(file, "worker-%d-content\n", workerID)
+				return errWrite
+			})
 			if err != nil {
 				errs <- err
-				return
-			}
-			content := fmt.Sprintf("worker-%d-content\n", workerID)
-			if _, errWrite := f.WriteString(content); errWrite != nil {
-				_ = f.Close()
-				errs <- errWrite
-				return
-			}
-			if errClose := f.Close(); errClose != nil {
-				errs <- errClose
 				return
 			}
 			paths <- path
@@ -47,7 +88,7 @@ func TestCreateUniqueLogFile_ConcurrentCollisions(t *testing.T) {
 	close(errs)
 
 	for err := range errs {
-		t.Fatalf("createUniqueLogFile error: %v", err)
+		t.Fatalf("writeClosedRequestLog error: %v", err)
 	}
 
 	seenPaths := make(map[string]bool, workers)
@@ -59,7 +100,7 @@ func TestCreateUniqueLogFile_ConcurrentCollisions(t *testing.T) {
 		}
 		seenPaths[path] = true
 
-		if !strings.HasSuffix(path, "-00000000.log") {
+		if !strings.HasPrefix(filepath.Base(path), "v1_chat_completions-closed--") || !strings.HasSuffix(path, "-00000000.log") {
 			t.Fatalf("path %q does not have expected suffix -00000000.log", path)
 		}
 
@@ -81,36 +122,25 @@ func TestCreateUniqueLogFile_ConcurrentCollisions(t *testing.T) {
 
 func TestFileRequestLogger_DeterministicPreExistingCollision(t *testing.T) {
 	logsDir := t.TempDir()
-	const targetFilename = "v1_chat_completions-2026-09-23T120000-00000000.log"
+	const targetFilename = "v1_chat_completions-closed--2026-09-23T120000-00000000.log"
 
-	// 1. Create the initial file
-	f1, path1, err1 := createUniqueLogFile(logsDir, targetFilename)
+	writeContent := func(content string) func(*os.File) error {
+		return func(file *os.File) error {
+			_, errWrite := file.WriteString(content)
+			return errWrite
+		}
+	}
+	path1, err1 := writeClosedRequestLog(logsDir, targetFilename, writeContent("first-log-content"))
 	if err1 != nil {
-		t.Fatalf("first createUniqueLogFile error: %v", err1)
+		t.Fatalf("first publish: %v", err1)
 	}
-	if _, errWrite := f1.WriteString("first-log-content"); errWrite != nil {
-		_ = f1.Close()
-		t.Fatalf("write first log: %v", errWrite)
-	}
-	if errClose := f1.Close(); errClose != nil {
-		t.Fatalf("close first log: %v", errClose)
-	}
-
-	// 2. Deterministically request the exact same targetFilename again
-	f2, path2, err2 := createUniqueLogFile(logsDir, targetFilename)
+	path2, err2 := writeClosedRequestLog(logsDir, targetFilename, writeContent("second-log-content"))
 	if err2 != nil {
-		t.Fatalf("second createUniqueLogFile error: %v", err2)
-	}
-	if _, errWrite := f2.WriteString("second-log-content"); errWrite != nil {
-		_ = f2.Close()
-		t.Fatalf("write second log: %v", errWrite)
-	}
-	if errClose := f2.Close(); errClose != nil {
-		t.Fatalf("close second log: %v", errClose)
+		t.Fatalf("second publish: %v", err2)
 	}
 
 	// Verify path2 received the _1 collision sequence
-	expectedSecondName := "v1_chat_completions-2026-09-23T120000_1-00000000.log"
+	expectedSecondName := "v1_chat_completions-closed--2026-09-23T120000_1-00000000.log"
 	if filepath.Base(path2) != expectedSecondName {
 		t.Fatalf("path2 basename = %q, want %q", filepath.Base(path2), expectedSecondName)
 	}

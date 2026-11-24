@@ -2,7 +2,6 @@ package logging
 
 import (
 	"bytes"
-	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -242,22 +241,11 @@ func (w *FileStreamingLogWriter) Close() error {
 		w.logFilename = "error-" + w.logFilename
 	}
 
-	logFile, _, errOpen := createUniqueLogFile(w.logsDir, w.logFilename)
-	if errOpen != nil {
-		w.cleanupTempFiles()
-		return fmt.Errorf("failed to create log file: %w", errOpen)
-	}
-
-	writeErr := w.writeFinalLog(logFile)
-	if errClose := logFile.Close(); errClose != nil {
-		log.WithError(errClose).Warn("failed to close request log file")
-		if writeErr == nil {
-			writeErr = errClose
-		}
-	}
-
+	_, errPublish := writeClosedRequestLog(w.logsDir, w.logFilename, func(logFile *os.File) error {
+		return w.writeFinalLog(logFile)
+	})
 	w.cleanupTempFiles()
-	return writeErr
+	return errPublish
 }
 
 // Discard stops the streaming writer and removes temporary files without creating a final log file.

@@ -3,6 +3,7 @@ package logging
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"fmt"
 	"io"
 	"os"
@@ -133,42 +134,32 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 		responseToWrite = response
 	}
 
-	logFile, _, errOpen := createUniqueLogFile(l.logsDir, filename)
-	if errOpen != nil {
-		return fmt.Errorf("failed to create log file: %w", errOpen)
-	}
-
-	writeErr := l.writeNonStreamingLog(
-		logFile,
-		url,
-		method,
-		requestHeaders,
-		body,
-		requestBodyPath,
-		websocketTimeline,
-		websocketTimelineSource,
-		apiRequest,
-		apiRequestSource,
-		apiResponse,
-		apiResponseSource,
-		apiWebsocketTimeline,
-		apiWebsocketTimelineSource,
-		apiResponseErrors,
-		statusCode,
-		responseHeaders,
-		responseToWrite,
-		decompressErr,
-		requestTimestamp,
-		apiResponseTimestamp,
-	)
-	if errClose := logFile.Close(); errClose != nil {
-		log.WithError(errClose).Warn("failed to close request log file")
-		if writeErr == nil {
-			return errClose
-		}
-	}
-	if writeErr != nil {
-		return fmt.Errorf("failed to write log file: %w", writeErr)
+	if _, errPublish := writeClosedRequestLog(l.logsDir, filename, func(logFile *os.File) error {
+		return l.writeNonStreamingLog(
+			logFile,
+			url,
+			method,
+			requestHeaders,
+			body,
+			requestBodyPath,
+			websocketTimeline,
+			websocketTimelineSource,
+			apiRequest,
+			apiRequestSource,
+			apiResponse,
+			apiResponseSource,
+			apiWebsocketTimeline,
+			apiWebsocketTimelineSource,
+			apiResponseErrors,
+			statusCode,
+			responseHeaders,
+			responseToWrite,
+			decompressErr,
+			requestTimestamp,
+			apiResponseTimestamp,
+		)
+	}); errPublish != nil {
+		return errPublish
 	}
 
 	if force && !l.enabled {
@@ -271,7 +262,7 @@ func (l *FileRequestLogger) ensureLogsDir() error {
 }
 
 // generateFilename creates a sanitized filename from the URL path and current timestamp.
-// Format: v1-responses-2025-12-23T195811-a1b2c3d4.log
+// Format: v1-responses-closed--2025-12-23T195811-a1b2c3d4.log
 //
 // Parameters:
 //   - url: The request URL
@@ -308,47 +299,65 @@ func (l *FileRequestLogger) generateFilename(url string, requestID ...string) st
 
 	// Defense in depth: the sanitizer already removes both separators, but the
 	// final component must never be able to climb out of the log directory.
-	name := fmt.Sprintf("%s-%s-%s.log", sanitized, timestamp, idPart)
+	// The request-path sanitizer collapses double hyphens. It cannot generate this marker.
+	name := fmt.Sprintf("%s-closed--%s-%s.log", sanitized, timestamp, idPart)
 	return filepath.Base(name)
 }
 
-// createUniqueLogFile atomically opens a unique log file within dir. If a file with filename already exists,
-// it avoids overwriting by injecting an incrementing sequence number before the trailing request ID component.
-func createUniqueLogFile(dir, filename string) (*os.File, string, error) {
-	if filename == "" || filename == "." || filename == ".." || strings.ContainsAny(filename, `/\`) || strings.Contains(filename, "..") || filepath.Base(filename) != filename {
-		return nil, "", fmt.Errorf("invalid log filename: %q", filename)
+// writeClosedRequestLog publishes a complete file only after its writer has closed it.
+func writeClosedRequestLog(dir, filename string, writeLog func(*os.File) error) (string, error) {
+	if filename == "" || filename == "." || filename == ".." || strings.ContainsAny(filename, "/\\") || strings.Contains(filename, "..") || filepath.Base(filename) != filename {
+		return "", fmt.Errorf("invalid log filename: %q", filename)
 	}
+
+	staged := filepath.Join(dir, ".request-log-"+rand.Text()+".tmp")
+	file, errOpen := os.OpenFile(staged, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if errOpen != nil {
+		return "", fmt.Errorf("failed to stage request log: %w", errOpen)
+	}
+	removeStaged := true
+	defer func() {
+		_ = file.Close()
+		if removeStaged {
+			if errRemove := os.Remove(staged); errRemove != nil && !os.IsNotExist(errRemove) {
+				log.WithError(errRemove).Warn("failed to remove staged request log")
+			}
+		}
+	}()
+	writeErr := writeLog(file)
+	closeErr := file.Close()
+	if writeErr != nil {
+		return "", fmt.Errorf("failed to write request log: %w", writeErr)
+	}
+	if closeErr != nil {
+		return "", fmt.Errorf("failed to close request log: %w", closeErr)
+	}
+	// Keep the completed staging file if the filesystem cannot publish it.
+	removeStaged = false
+
 	ext := filepath.Ext(filename)
 	base := strings.TrimSuffix(filename, ext)
-	idx := strings.LastIndex(base, "-")
-	prefix := base
-	idPart := ""
-	if idx > 0 {
-		prefix = base[:idx]
-		idPart = base[idx+1:]
+	prefix, idPart := base, ""
+	if idx := strings.LastIndex(base, "-"); idx > 0 {
+		prefix, idPart = base[:idx], base[idx+1:]
 	}
-
-	target := filepath.Join(dir, filename)
-	logFile, errOpen := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
-	if errOpen == nil {
-		return logFile, target, nil
-	}
-	if !os.IsExist(errOpen) {
-		return nil, "", errOpen
-	}
-
-	for seq := 1; seq <= 1000; seq++ {
-		candidateName := fmt.Sprintf("%s_%d-%s%s", prefix, seq, idPart, ext)
+	for seq := 0; seq <= 1000; seq++ {
+		candidateName := filename
+		if seq != 0 {
+			candidateName = fmt.Sprintf("%s_%d-%s%s", prefix, seq, idPart, ext)
+		}
 		candidatePath := filepath.Join(dir, candidateName)
-		logCandidate, errCandidate := os.OpenFile(candidatePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
-		if errCandidate == nil {
-			return logCandidate, candidatePath, nil
+		// Link publishes without replacing an existing request log with a colliding ID.
+		errLink := os.Link(staged, candidatePath)
+		if errLink == nil {
+			removeStaged = true
+			return candidatePath, nil
 		}
-		if !os.IsExist(errCandidate) {
-			return nil, "", errCandidate
+		if !os.IsExist(errLink) {
+			return "", fmt.Errorf("failed to publish closed request log: %w", errLink)
 		}
 	}
-	return nil, "", fmt.Errorf("too many conflicting log files for %s", filename)
+	return "", fmt.Errorf("too many conflicting log files for %s", filename)
 }
 
 // sanitizeForFilename replaces characters that are not safe for filenames.
