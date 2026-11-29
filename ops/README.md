@@ -537,8 +537,8 @@ manifest. The command keeps local copies by default. `--archive-only` explicitly
 selects that mode, and `--prune` explicitly allows deletion after verification.
 The flags are mutually exclusive. The scheduled job passes `--prune`. Andrew
 chose on November 29, 2026 to remove each Mac copy once its archive copy
-verifies. From November 22 to 29 the job ran `--archive-only`, and
-`~/cliproxy/logs` grew to 25.4 GiB. A prune run ignores the index and hashes
+verifies. From November 22 the job ran `--archive-only`, and by November 28
+`~/cliproxy/logs` had grown to 25.4 GiB. A prune run ignores the index and hashes
 each eligible file and its archive copy before it deletes anything. It deletes
 a file only after its copy is published and recorded in `SHA256SUMS`, and
 never while the destination is unmounted. `CLIPROXY_LOG_MIN_AGE_SECONDS`
