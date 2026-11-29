@@ -155,9 +155,9 @@ This checkout keeps high-detail T3 and CLIProxy traces for diagnosing reconnects
 ./bin/collect-t3-cliproxy-traces 15
 ```
 
-The collector writes a timestamped directory under `logs/` containing the matching T3 desktop/server traces, the CLIProxy application log tail, and up to 25 recent full proxy request logs. Pass a window from 1 to 1440 minutes when a different interval is needed.
+The collector writes a timestamped directory under `logs/` containing the matching T3 desktop/server traces, the CLIProxy application log tail, and up to 25 recent full proxy request logs. Pass a window from 1 to 1440 minutes when a different interval is needed. Request logs move to the Storage archive about an hour after they close, so a longer window finds only the last hour's request logs on the Mac.
 
-CLIProxy's delete-based size ceiling is disabled. Closed GPT, Anthropic, and other provider logs are copied to the Storage archive (Innie from November 18 and TheCloud before that), SHA-256 verified, and kept locally by the launchd archive job documented in `ops/README.md`, which runs `--archive-only`. Authorization, API-key, token, and secret headers are masked, but request bodies and model responses are intentionally retained and may contain private project content. Trace bundles and log archives are private and must be reviewed before sharing.
+CLIProxy's delete-based size ceiling is disabled. Closed GPT, Anthropic, and other provider logs are copied to the Storage archive (Innie from November 18 and TheCloud before that), SHA-256 verified, and then removed from the Mac by the launchd archive job documented in `ops/README.md`, which runs `--prune`. A log stays on the Mac for its first hour, and for as long as Storage is not mounted. Authorization, API-key, token, and secret headers are masked, but request bodies and model responses are intentionally retained and may contain private project content. Trace bundles and log archives are private and must be reviewed before sharing.
 
 ### Codex failover
 

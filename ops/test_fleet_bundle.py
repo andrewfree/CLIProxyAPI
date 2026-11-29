@@ -258,11 +258,15 @@ class FleetBundleTest(unittest.TestCase):
         archive_label = "com.rever.cliproxy-log-archive"
         archive_plist = agents / (archive_label + ".plist")
         stale = plistlib.loads(archive_plist.read_bytes())
-        self.assertEqual(stale["ProgramArguments"].pop(), "--archive-only")
+        self.assertEqual(stale["ProgramArguments"].pop(), "--prune")
+        archive_plist.write_bytes(plistlib.dumps(stale))
+        self.assertEqual(bundle.verify_bundle(host, manifest, launchers)["issues"], ["P0/" + archive_label])
+        # A job still installed from an archive-only bundle keeps every Mac copy, which is drift.
+        stale["ProgramArguments"].append("--archive-only")
         archive_plist.write_bytes(plistlib.dumps(stale))
         self.assertEqual(bundle.verify_bundle(host, manifest, launchers)["issues"], ["P0/" + archive_label])
         # An installed plist still pointing at a retired archive drive is drift too.
-        stale["ProgramArguments"].append("--archive-only")
+        stale["ProgramArguments"][-1] = "--prune"
         good_environment = dict(stale["EnvironmentVariables"])
         for key, old in (("CLIPROXY_LOG_ARCHIVE_ROOT", "/Volumes/Innie/backups/llm-logs/cliproxy/m5/live"),
                          ("CLIPROXY_LOG_ARCHIVE_MOUNT", "/Volumes/Innie")):
@@ -279,8 +283,8 @@ class FleetBundleTest(unittest.TestCase):
         self.assertEqual(set(bundle.verify_bundle(host, manifest, launchers)["issues"]),
                          {"P0/" + archive_label, "P0/file:ops/" + archive_label + ".plist"})
         shipped_plist.write_bytes(saved)
-        # The combined check below keeps the earlier missing --archive-only drift installed.
-        self.assertEqual(stale["ProgramArguments"].pop(), "--archive-only")
+        # The combined check below keeps the earlier missing --prune drift installed.
+        self.assertEqual(stale["ProgramArguments"].pop(), "--prune")
         archive_plist.write_bytes(plistlib.dumps(stale))
         launchers[0] = str(self.root / "cliproxy/ops/claude_account_launcher.mjs")
         (self.destination / "archive_logs.py").write_text("edited")

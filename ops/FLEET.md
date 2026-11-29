@@ -188,10 +188,13 @@ rm -f ops/runtime/watchdog.pause
 ```
 
 **Mac rollback safety.** Before any bundle rollback, disable the log archive
-job and unload it if loaded. Stop if either operation fails. Keep the job
-disabled and unloaded when the rollback bundle's archive plist lacks
-`--archive-only` or contains `--prune`. A pre-archive-only bundle can prune
-Mac logs as soon as its old job loads. A rollback across a destination change
+job and unload it if loaded. Stop if either operation fails. The shipped
+job passes `--prune`: Andrew chose on November 29, 2026 to remove each Mac
+copy once its Storage copy verifies. A rollback to a bundle from November 22
+to 28 passes `--archive-only` and keeps every Mac copy again. Keep the job
+disabled and unloaded when the rollback bundle's archive plist passes neither
+flag. Those bundles predate November 22, and their job pruned by default
+after archiving to an older drive. A rollback across a destination change
 also returns the job to the old drive, and P0 still reports ok because the
 installed plist matches the shipped one. Check the rollback bundle's
 `CLIPROXY_LOG_ARCHIVE_ROOT` before installing its plist.
@@ -244,8 +247,8 @@ refuses pre-bundle commits. Keep `commit` set to the rollback SHA.
 
 After a later ship or bundle rollback, reinstall the token helper from the
 bundle when it changed and use the watchdog-only block above for watchdog
-plist changes. When the archive plist has `--archive-only` and omits
-`--prune`, use [Install the archive plist from the active bundle](README.md#install-the-archive-plist-from-the-active-bundle)
+plist changes. When the archive plist passes exactly one of `--archive-only`
+or `--prune` and names the current archive root, use [Install the archive plist from the active bundle](README.md#install-the-archive-plist-from-the-active-bundle)
 to resume it. That block verifies the already shipped release against `commit`
 and installs from it. LaunchAgents are installed as copies. Reinstall the
 monitor's plist with the block in

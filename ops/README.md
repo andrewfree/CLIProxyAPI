@@ -354,9 +354,11 @@ receipt.
 Factory reset, Docker volume deletion, and deleting `Docker.raw` are never watchdog actions.
 
 `com.rever.cliproxy-log-archive` runs at login and every 300 seconds with
-`--archive-only`, keeping the Mac copies. It considers closed `.log` and
-`.log.gz` files at least one hour old, including Lumberjack's closed
-`main-<timestamp>.log` rotations. The active `main.log` stays local.
+`--prune`. It considers closed `.log` and `.log.gz` files at least one hour
+old, including Lumberjack's closed `main-<timestamp>.log` rotations. It copies
+each one to the Storage archive, verifies the copy, and then removes the Mac
+copy. The active `main.log` stays local. When Storage is not mounted, the job
+copies and removes nothing.
 
 ## Install and inspect
 
@@ -533,7 +535,20 @@ Closed logs are grouped by UTC modification date under `requests/YYYY/MM/DD/`.
 Each new copy is SHA-256 verified and recorded in the append-only `SHA256SUMS`
 manifest. The command keeps local copies by default. `--archive-only` explicitly
 selects that mode, and `--prune` explicitly allows deletion after verification.
-The flags are mutually exclusive. Archive-only runs keep a verification index in
+The flags are mutually exclusive. The scheduled job passes `--prune`. Andrew
+chose on November 29, 2026 to remove each Mac copy once its archive copy
+verifies. From November 22 to 29 the job ran `--archive-only`, and
+`~/cliproxy/logs` grew to 25.4 GiB. A prune run ignores the index and hashes
+each eligible file and its archive copy before it deletes anything. It deletes
+a file only after its copy is published and recorded in `SHA256SUMS`, and
+never while the destination is unmounted. `CLIPROXY_LOG_MIN_AGE_SECONDS`
+(3600) sets both when a log is archived and when its Mac copy is removed.
+After that hour a log exists only on Storage until the
+[encrypted backup](#encrypted-backup-of-the-archive) commits its UTC day,
+which happens once the following UTC day has also ended: up to about three
+days later. Read older logs under
+`/Volumes/Storage/backups/llm-logs/cliproxy/m5/live/requests/YYYY/MM/DD/`.
+Archive-only runs keep a verification index in
 `ops/runtime/archive-index.json` under the instance root. The job counts a
 file as `skipped_by_index` when the source and archive metadata still match,
 and `SHA256SUMS` has the recorded inode and is at least as long as recorded.
@@ -713,8 +728,10 @@ if release is None or manifest.get("commit") != commit:
 data, mode = fleet_bundle.read_regular(release / staged.name)
 if fleet_bundle.file_record(data, mode) != manifest["files"].get(f"ops/{staged.name}"):
     raise SystemExit("Archive plist does not match the active bundle manifest")
-expected = ["/opt/homebrew/bin/python3", str(root / "archive_logs.py"), "--archive-only"]
-if plistlib.loads(data).get("ProgramArguments") != expected:
+arguments = plistlib.loads(data).get("ProgramArguments")
+prefix = ["/opt/homebrew/bin/python3", str(root / "archive_logs.py")]
+if (not isinstance(arguments, list) or arguments[:2] != prefix
+        or arguments[2:] not in (["--prune"], ["--archive-only"])):
     raise SystemExit("Unexpected log archive ProgramArguments")
 staged.write_bytes(data)
 PY
@@ -726,11 +743,14 @@ PY
 )
 ```
 
-Confirm the loaded arguments include `--archive-only`. Require a fresh
-completed run after `bootstrap` with both `pruned=0` and `failures=0` in the
-same summary line in `ops/runtime/archive.log` under the Mac instance root.
-When an eligible new log is available, confirm the archive copy and its
-manifest entry appear and the Mac copy remains.
+Confirm the loaded arguments end with `--prune`, or with `--archive-only`
+after a rollback to a bundle from November 22 to 28. Require a fresh completed
+run after `bootstrap` with `failures=0` in its summary line in
+`ops/runtime/archive.log` under the Mac instance root. With `--prune`, when an
+eligible new log is available, confirm its archive copy and manifest entry
+appear, the run counts it under `pruned`, and the Mac copy is gone, while logs
+younger than an hour stay. With `--archive-only`, require `pruned=0` and
+confirm the Mac copy remains.
 
 To roll back the activation, return the job to its disabled and unloaded state.
 

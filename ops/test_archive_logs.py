@@ -116,6 +116,20 @@ class LogArchiverTest(unittest.TestCase):
         ).splitlines()
         self.assertEqual(len(manifest_lines), 2)
 
+    def test_prune_rearchives_a_damaged_copy_before_deleting_the_source(self) -> None:
+        source = self.write_log("indexed.log", b"original bytes\n", age_seconds=7_200)
+        self.assertEqual(self.archiver(prune=False).run().archived, 1)
+        self.assertTrue(self.index.exists())
+        (copy,) = (self.archive / "requests").rglob("indexed.log")
+        copy.write_bytes(b"damaged copy!!\n")
+
+        result = self.archiver(prune=True).run()
+
+        self.assertEqual((result.archived, result.pruned, result.failures), (1, 1, 0))
+        self.assertFalse(source.exists())
+        kept = {path.read_bytes() for path in (self.archive / "requests").rglob("indexed.log*")}
+        self.assertIn(b"original bytes\n", kept)
+
     def test_index_hit_does_not_hash_or_load_full_manifest(self) -> None:
         source = self.write_log("existing.log", b"closed\n", age_seconds=7_200)
         self.assertEqual(self.archiver(prune=False).run().archived, 1)
