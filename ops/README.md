@@ -539,14 +539,31 @@ The flags are mutually exclusive. The scheduled job passes `--prune`. Andrew
 chose on November 29, 2026 to remove each Mac copy once its archive copy
 verifies. From November 22 the job ran `--archive-only`, and by November 28
 `~/cliproxy/logs` had grown to 25.4 GiB. A prune run ignores the index and hashes
-each eligible file and its archive copy before it deletes anything. It deletes
-a file only after its copy is published and recorded in `SHA256SUMS`, and
-never while the destination is unmounted. `CLIPROXY_LOG_MIN_AGE_SECONDS`
-(3600) sets both when a log is archived and when its Mac copy is removed.
-After that hour a log exists only on Storage until the
-[encrypted backup](#encrypted-backup-of-the-archive) commits its UTC day,
-which happens once the following UTC day has also ended: up to about three
-days later. Read older logs under
+each eligible file and its archive copy. It deletes Mac copies only after all of
+these hold:
+
+- the archive root and `SHA256SUMS` already exist on the mounted volume (a prune
+  run never creates them, so a different disk mounted as Storage is refused);
+- every archive directory resolves inside the archive root;
+- each copy is published and recorded in `SHA256SUMS`;
+- `ops/runtime/log-backup-last-success` shows an encrypted backup within the last
+  36 hours;
+- every new copy, its directories and `SHA256SUMS` are flushed with
+  `F_FULLFSYNC`, which empties the USB drive's write cache; plain `fsync` on
+  macOS does not.
+
+Otherwise the run keeps the Mac copies and counts a failure. This includes an
+unmounted, read-only or full Storage, a malformed `SHA256SUMS` tail, and a
+stale or missing backup record. Then `~/cliproxy/logs` grows again, and the
+only sign is `failures=` in `ops/runtime/archive.log`, because the job's output
+goes to `/dev/null`. Check `diskutil info /Volumes/Storage` for container free
+space. `CLIPROXY_LOG_MIN_AGE_SECONDS` (3600) sets both when a log is archived
+and when its Mac copy is removed. After that a log exists only on Storage
+until the [encrypted backup](#encrypted-backup-of-the-archive) commits its UTC
+day. That happens once the following UTC day has also ended, normally about
+two and a half days later. While Innie is missing or full or the backup fails,
+pruning stops within 36 hours, but the logs already pruned keep one copy until
+the backup succeeds again. Read older logs under
 `/Volumes/Storage/backups/llm-logs/cliproxy/m5/live/requests/YYYY/MM/DD/`.
 Archive-only runs keep a verification index in
 `ops/runtime/archive-index.json` under the instance root. The job counts a

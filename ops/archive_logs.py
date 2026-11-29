@@ -23,8 +23,10 @@ from stat import S_ISREG
 from typing import BinaryIO, Callable, NamedTuple
 
 if __package__:
+    from .backup_log_archive import fsync_path
     from .instance_root import instance_root, MissingInstanceRoot
 else:
+    from backup_log_archive import fsync_path
     from instance_root import instance_root, MissingInstanceRoot
 
 
@@ -32,6 +34,9 @@ else:
 # (for example --check-only from ops/README.md) inspects the live destination.
 DEFAULT_ARCHIVE_ROOT = Path("/Volumes/Storage/backups/llm-logs/cliproxy/m5/live")
 DEFAULT_MOUNT_POINT = Path("/Volumes/Storage")
+# Pruning stops when the daily encrypted backup (ops/backup_log_archive.py) has
+# not succeeded for this long, so new local deletions wait for a second copy.
+MAX_BACKUP_AGE_SECONDS = 36 * 3600
 
 FileFingerprint = tuple[int, int, int, int, int]
 CachedFileFingerprint = tuple[int, int, int, int]
@@ -53,6 +58,8 @@ class ArchiveConfig:
     prune: bool = False
     require_mounted_destination: bool = True
     index_path: Path | None = None
+    backup_success_path: Path | None = None
+    max_backup_age_seconds: int = MAX_BACKUP_AGE_SECONDS
 
 
 @dataclass
@@ -116,6 +123,16 @@ class LogArchiver:
         if self.config.require_mounted_destination and not mount.is_mount():
             self.logger.error("Archive mount is not mounted: %s", mount)
             return False
+        if self.config.prune:
+            # A different volume mounted at the same path has no archive yet.
+            # Never create one there and then delete Mac copies against it.
+            if not archive.is_dir() or not (archive / "SHA256SUMS").is_file():
+                self.logger.error(
+                    "Prune needs the existing archive root and SHA256SUMS at %s; nothing was archived or pruned",
+                    archive,
+                )
+                return False
+            return True
         try:
             archive.mkdir(parents=True, exist_ok=True)
         except OSError as error:
@@ -315,6 +332,8 @@ class LogArchiver:
     ) -> tuple[Path, FileFingerprint, bool]:
         primary = self._destination_for(source)
         primary.parent.mkdir(parents=True, exist_ok=True)
+        if not primary.parent.resolve(strict=True).is_relative_to(self.config.archive_root.resolve(strict=True)):
+            raise OSError(f"archive directory resolves outside the archive root: {primary.parent}")
         collision = primary.with_name(f"{primary.name}.sha256-{source_digest}")
         temporary = primary.with_name(
             f".{primary.name}.partial-{os.getpid()}-{uuid.uuid4().hex}"
@@ -356,7 +375,7 @@ class LogArchiver:
 
     def _archive_one(
         self, source: Path, fingerprint: FileFingerprint, result: ArchiveResult
-    ) -> VerifiedCopy:
+    ) -> tuple[VerifiedCopy, Path]:
         source_digest = self._sha256(source)
         if self._fingerprint(source) != fingerprint:
             raise OSError("source changed while hashing")
@@ -369,15 +388,65 @@ class LogArchiver:
             self.logger.info("Archived %s", source.name)
         else:
             result.already_archived += 1
-        if self.config.prune:
-            if self._fingerprint(source) != fingerprint:
-                raise OSError("source changed before local prune")
-            source.unlink()
-            result.pruned += 1
-            self.logger.info("Pruned verified local copy %s", source.name)
         relative = destination.relative_to(self.config.archive_root).as_posix()
         # Device numbers can change on reattachment, so keep them in memory only.
-        return VerifiedCopy(fingerprint[1:], relative, archived_fingerprint[1:])
+        return VerifiedCopy(fingerprint[1:], relative, archived_fingerprint[1:]), destination
+
+    def _backup_too_old(self) -> str | None:
+        path = self.config.backup_success_path
+        if path is None:
+            return None
+        try:
+            stamp = datetime.fromisoformat(path.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError) as error:
+            return f"no usable encrypted backup record at {path}: {error}"
+        if stamp.tzinfo is None:
+            return f"the encrypted backup record at {path} has no time zone"
+        age = self.clock() - stamp.timestamp()
+        if not 0 <= age <= self.config.max_backup_age_seconds:
+            return (f"the last encrypted backup succeeded at {stamp.isoformat()}, not within "
+                    f"{self.config.max_backup_age_seconds // 3600} hours")
+        return None
+
+    def _flush_archive(self, destinations: list[Path]) -> None:
+        # Storage is a USB disk: F_FULLFSYNC empties the drive's write cache,
+        # which plain fsync leaves alone on macOS.
+        root = self.config.archive_root
+        directories: set[Path] = set()
+        for destination in destinations:
+            fsync_path(destination)
+            parent = destination.parent
+            while parent != root and parent != parent.parent:
+                directories.add(parent)
+                parent = parent.parent
+        for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+            fsync_path(directory)
+        fsync_path(root)
+        fsync_path(self._manifest_path)
+
+    def _prune(self, archived: list[tuple[Path, FileFingerprint, Path]], result: ArchiveResult) -> None:
+        reason = self._backup_too_old()
+        if reason is not None:
+            result.failures += 1
+            self.logger.error("Kept %d local log(s): %s", len(archived), reason)
+            return
+        try:
+            self._flush_archive([destination for _, _, destination in archived])
+        except OSError as error:
+            result.failures += 1
+            self.logger.error("Kept %d local log(s): cannot flush the archive to disk: %s", len(archived), error)
+            return
+        for source, fingerprint, _ in archived:
+            try:
+                if self._fingerprint(source) != fingerprint:
+                    raise OSError("source changed before local prune")
+                source.unlink()
+            except OSError as error:
+                result.failures += 1
+                self.logger.error("Kept local %s: %s", source.name, error)
+                continue
+            result.pruned += 1
+            self.logger.info("Pruned verified local copy %s", source.name)
 
     def run(self, *, check_only: bool = False) -> ArchiveResult:
         result = ArchiveResult()
@@ -414,6 +483,7 @@ class LogArchiver:
             self.logger.error("Cannot check archive state: %s", error)
             return result
         verified = {name: copy for name, copy in (previous or {}).items() if name in source_names}
+        archived: list[tuple[Path, FileFingerprint, Path]] = []
         for source in candidates:
             cached = verified.pop(source.name, None)
             try:
@@ -422,12 +492,16 @@ class LogArchiver:
                     verified[source.name] = cached
                     result.skipped_by_index += 1
                     continue
-                copy = self._archive_one(source, fingerprint, result)
+                copy, destination = self._archive_one(source, fingerprint, result)
+                if self.config.prune:
+                    archived.append((source, fingerprint, destination))
                 if index_path is not None:
                     verified[source.name] = copy
             except OSError as error:
                 result.failures += 1
                 self.logger.error("Kept local %s: %s", source.name, error)
+        if archived:
+            self._prune(archived, result)
         if index_path is not None and self._manifest_state is not None and verified != previous:
             try:
                 if not self._manifest_covers(self._stat_manifest(), self._manifest_state):
@@ -521,6 +595,7 @@ def main() -> int:
             min_age_seconds=args.min_age_seconds,
             prune=args.prune,
             index_path=runtime / "archive-index.json",
+            backup_success_path=runtime / "log-backup-last-success",
         )
         result = LogArchiver(config, logger=logger).run(check_only=args.check_only)
     return 1 if result.failures else 0

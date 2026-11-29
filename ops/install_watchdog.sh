@@ -30,12 +30,11 @@ import sys
 
 with open(sys.argv[1], "rb") as plist:
     arguments = plistlib.load(plist)["ProgramArguments"]
-modes = [arg for arg in arguments[2:] if arg in ("--archive-only", "--prune")] if isinstance(arguments, list) else []
 valid = (isinstance(arguments, list) and all(isinstance(arg, str) for arg in arguments)
-         and len(modes) == 1)
+         and arguments[2:] in (["--archive-only"], ["--prune"]))
 sys.exit(not valid)
 ' "$source_plist"; then
-            printf 'Cannot install %s: ProgramArguments requires exactly one of --archive-only or --prune.\n' "$label" >&2
+            printf 'Cannot install %s: ProgramArguments must end with exactly one of --archive-only or --prune and nothing else.\n' "$label" >&2
             exit 1
         fi
     fi
