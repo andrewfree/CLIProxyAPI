@@ -207,6 +207,24 @@ class BackupTest(unittest.TestCase):
             backup.publish(partial, final)
         self.assertEqual(final.read_text(), "committed")
 
+    def test_a_failure_after_the_marker_keeps_the_committed_part(self):
+        # An archive run may remove Mac copies as soon as the marker exists.
+        self.add("2026-11-22", "a.log", b"alpha")
+        marker = self.backup_root / "2026-11-22.part01.sha256"
+        real = backup.fsync_path
+
+        def flush(path, **kwargs):
+            if path == self.backup_root and marker.exists():
+                raise OSError("injected folder flush failure")
+            real(path, **kwargs)
+
+        with mock.patch.object(backup, "fsync_path", side_effect=flush):
+            with self.assertRaisesRegex(backup.BackupError, "1 day\\(s\\) failed: 2026-11-22"):
+                backup.back_up(self.config, TODAY)
+        self.assertEqual(self.parts("2026-11-22"), ["2026-11-22.part01"])
+        self.assertEqual(list(self.backup_root.glob("*.partial")), [])
+        self.assertEqual(backup.back_up(self.config, TODAY), {"parts_written": 0, "files_written": 0})
+
     def test_runs_from_any_checkout_share_one_lock(self):
         import fcntl
         self.add("2026-11-22", "a.log", b"alpha")

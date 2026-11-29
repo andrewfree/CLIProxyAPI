@@ -356,9 +356,11 @@ Factory reset, Docker volume deletion, and deleting `Docker.raw` are never watch
 `com.rever.cliproxy-log-archive` runs at login and every 300 seconds with
 `--prune`. It considers closed `.log` and `.log.gz` files at least one hour
 old, including Lumberjack's closed `main-<timestamp>.log` rotations. It copies
-each one to the Storage archive, verifies the copy, and then removes the Mac
-copy. The active `main.log` stays local. When Storage is not mounted, the job
-copies and removes nothing.
+each one to the Storage archive and verifies the copy. It removes the Mac copy
+only once a committed encrypted backup part on Innie also holds the same bytes,
+about 1.5 to 2.5 days later. The active `main.log` stays local. When Storage is
+not mounted, the job copies and removes nothing. When Innie is not mounted, it
+still copies but removes nothing.
 
 ## Install and inspect
 
@@ -556,25 +558,34 @@ Mac copy only after all of these hold:
   `.sha256` all present), read from `CLIPROXY_LOG_BACKUP_ROOT` on the mounted
   `CLIPROXY_LOG_BACKUP_MOUNT` (the backup job's own defaults);
 - every copy about to lose its Mac twin, its folders and `SHA256SUMS` are
-  flushed with `F_FULLFSYNC`, which empties the USB drive's write cache. A
-  failing `F_FULLFSYNC` keeps the Mac copy; it never falls back to plain `fsync`.
+  flushed with `F_FULLFSYNC`, which empties the USB drive's write cache, and so
+  are the three files of each backup part the run relies on and the backup
+  folder on Innie's SD card. A failing `F_FULLFSYNC`, or a part that has gone
+  since it was read, keeps the Mac copy; the run never falls back to plain
+  `fsync`.
 
 So a log stays on the Mac until the backup has packed it, which takes until the
 next 04:30 run after its UTC day and the following one have both ended: about 1.5
 to 2.5 days. There is no window with a single copy. A log that waits is checked
-through the index, so it is not hashed again every five minutes. Files that
-reach a day after its first backup part wait for the next part.
+through the index, so it is not hashed again every five minutes. Before it
+hashes any log it could remove, a run flushes the Storage archive and the Innie
+backup folder once. If either disk refuses `F_FULLFSYNC`, every log goes
+through the index and nothing is removed. Files that reach a day after its first
+backup part wait for the next part.
 
-The run keeps every Mac copy and counts a failure when Storage is unmounted,
-read-only or full, the `SHA256SUMS` tail is malformed, the archive root or
-manifest is missing, a flush fails, or Innie is unmounted or its backup root
-missing or unreadable. A log whose day is not backed up yet just waits, with no
-failure. Then `~/cliproxy/logs` grows again, and the only sign is `failures=` in
-`ops/runtime/archive.log`, because the job's output goes to `/dev/null`. Check
+The run counts a failure and keeps every Mac copy when Storage is unmounted or
+read-only, the `SHA256SUMS` tail is malformed, the archive root or manifest is
+missing, a flush fails, or Innie is unmounted or its backup root missing or
+unreadable. When Storage is full, logs not yet copied stay, while logs already
+on Storage and in a backup part can still be removed. In these cases
+`~/cliproxy/logs` grows again, and the only sign is `failures=` in
+`ops/runtime/archive.log`, because the job's output goes to `/dev/null`. A log
+whose day is not backed up yet just waits, with no failure. Check
 `diskutil info /Volumes/Storage` for container free space. Read older logs
 under `/Volumes/Storage/backups/llm-logs/cliproxy/m5/live/requests/YYYY/MM/DD/`.
-Archive-only runs keep a verification index in
-`ops/runtime/archive-index.json` under the instance root. The job counts a
+Both modes keep a verification index in
+`ops/runtime/archive-index.json` under the instance root. A log about to be
+removed is always hashed again instead. The job counts a
 file as `skipped_by_index` when the source and archive metadata still match,
 and `SHA256SUMS` has the recorded inode and is at least as long as recorded.
 Device numbers assigned during attachment are excluded from the index.
@@ -595,7 +606,7 @@ are reported in `ops/runtime/archive.log`.
 
 - **One part per finished UTC day.** The job reads `SHA256SUMS`, skips the current and previous UTC day because the archiver may still add to them, and packs each older day's files that no committed part holds yet. It tars, compresses with zstd and encrypts with age to the public recipient in the plist. Later arrivals for a day go into the next part.
 - **Checked while packing.** Each file's SHA-256 must match its manifest record, and the file must not change while it is read. Otherwise that day's part is not committed and is logged as a failure. Later days still run, and the run exits 1 at the end.
-- **Committed last, never replaced.** A part is `<day>.partNN.tar.zst.age`, then `.members`, then `.sha256`, which holds the ciphertext digest. Files are created exclusively and published with a hard link, so an existing name is never replaced, and each step is flushed to the card first. A part counts only when all three files exist. A failed attempt removes only the unfinished files it created. Committed parts are never deleted.
+- **Committed last, never replaced.** A part is `<day>.partNN.tar.zst.age`, then `.members`, then `.sha256`, which holds the ciphertext digest. Files are created exclusively and published with a hard link, so an existing name is never replaced, and each step is flushed to the card first. A part counts only when all three files exist. A failed attempt removes only the unfinished files it created. Once its `.sha256` is linked a part stays, even if a later step of that attempt fails, because the archive job may already have removed Mac copies on its strength. Committed parts are never deleted.
 - **Free space.** A part is refused unless the card has its uncompressed size plus 2 GiB free. Messages from age and zstd go to the log.
 - **Key.** The recipient is the public half of the age key the OpenObserve backup work made on November 24. Its private half has a passphrase-protected recovery copy on Will, and a copy on this Mac. The daily job never reads the private key.
 - **What stays readable.** The `.members` lists and `.sha256` markers are not encrypted, so file names and plaintext SHA-256 values are visible on Innie. That lets `--check`, restores and later runs work without the private key.
@@ -773,9 +784,10 @@ after a rollback to a bundle from November 22 to 28. Require a fresh completed
 run after `bootstrap` with `failures=0` in its summary line in
 `ops/runtime/archive.log` under the Mac instance root. With `--prune`, when an
 eligible new log is available, confirm its archive copy and manifest entry
-appear, the run counts it under `pruned`, and the Mac copy is gone, while logs
-younger than an hour stay. With `--archive-only`, require `pruned=0` and
-confirm the Mac copy remains.
+appear and the Mac copy stays, because no backup part holds it yet. For a day
+already in a committed backup part, confirm a run counts its logs under
+`pruned` and their Mac copies are gone. Logs younger than an hour stay. With
+`--archive-only`, require `pruned=0` and confirm the Mac copy remains.
 
 To roll back the activation, return the job to its disabled and unloaded state.
 

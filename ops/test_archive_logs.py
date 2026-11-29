@@ -1,4 +1,5 @@
 from contextlib import redirect_stderr
+from dataclasses import replace
 import io
 import logging
 import os
@@ -39,7 +40,7 @@ class LogArchiverTest(unittest.TestCase):
         return path
 
     def archiver(self, *, prune: bool = True, min_age_seconds: int = 3_600,
-                 backup: bool = True) -> LogArchiver:
+                 backup: bool = True, **overrides) -> LogArchiver:
         config = ArchiveConfig(
             source_dir=self.source,
             archive_root=self.archive,
@@ -51,7 +52,7 @@ class LogArchiverTest(unittest.TestCase):
             backup_root=self.backup if backup else None,
             backup_mount=self.root if backup else None,
         )
-        return LogArchiver(config, logger=self.logger, clock=lambda: self.now)
+        return LogArchiver(replace(config, **overrides), logger=self.logger, clock=lambda: self.now)
 
     def existing_archive(self) -> None:
         # The live Storage archive already has its root and manifest.
@@ -276,9 +277,16 @@ class LogArchiverTest(unittest.TestCase):
         self.assertEqual((result.pruned, result.failures), (2, 0))
         copies = sorted((self.archive / "requests").rglob("*.log"))
         day = copies[0].parent
+        parts = sorted(self.backup.glob("*.part*"))
+        self.assertEqual(len(parts), 3)  # ciphertext, .members and .sha256 marker
         for path in (*copies, day, day.parent, day.parent.parent, self.archive / "requests",
-                     self.archive, self.archive / "SHA256SUMS"):
+                     self.archive, self.archive / "SHA256SUMS", *parts, self.backup):
             self.assertIn(path, flushed)
+        # Each root is flushed again after the entries it holds, not only by
+        # the check before hashing.
+        last = {path: index for index, path in enumerate(flushed)}
+        self.assertGreater(last[self.archive], max(last[path] for path in copies))
+        self.assertGreater(last[self.backup], max(last[path] for path in parts))
 
         kept = self.write_log("kept.log", b"three\n", age_seconds=7_200)
         self.archiver(prune=False).run()
@@ -327,8 +335,98 @@ class LogArchiverTest(unittest.TestCase):
                     self.assertEqual((result.pruned, result.failures), (1, 0))
                     self.assertFalse(source.exists())
                     (copy,) = (self.archive / "requests").rglob("synced.log")
-                    for path in (copy, copy.parent, self.archive / "SHA256SUMS"):
+                    for path in (copy, copy.parent, self.archive / "SHA256SUMS",
+                                 *self.backup.glob("*.part*"), self.backup):
                         self.assertIn(path, calls)
+
+    def test_a_disk_refusing_f_fullfsync_keeps_waiting_logs_on_the_index(self) -> None:
+        self.existing_archive()
+        source = self.write_log("unflushable.log", b"closed\n", age_seconds=7_200)
+        self.archiver(prune=False).run()
+        self.back_up()
+
+        with (patch.object(archive_logs, "fsync_path", side_effect=OSError("F_FULLFSYNC refused")),
+              patch.object(LogArchiver, "_sha256", wraps=LogArchiver._sha256) as sha256):
+            results = [self.archiver().run() for _ in range(2)]
+
+        sha256.assert_not_called()
+        for result in results:
+            self.assertEqual((result.skipped_by_index, result.pruned, result.failures), (1, 0, 1))
+        self.assertTrue(source.exists())
+
+    def test_prune_keeps_the_copy_when_its_backup_part_goes_before_removal(self) -> None:
+        self.existing_archive()
+        source = self.write_log("vanishing.log", b"closed\n", age_seconds=7_200)
+        self.archiver(prune=False).run()
+        self.back_up()
+        (cipher,) = self.backup.glob("*.tar.zst.age")
+        real = LogArchiver._flush_archive
+
+        def flush_then_lose_the_part(archiver, destinations):
+            real(archiver, destinations)
+            cipher.unlink()
+
+        with patch.object(LogArchiver, "_flush_archive", autospec=True, side_effect=flush_then_lose_the_part):
+            result = self.archiver().run()
+
+        self.assertEqual((result.pruned, result.failures), (0, 1))
+        self.assertTrue(source.exists())
+
+    def test_a_source_that_changes_before_removal_is_kept(self) -> None:
+        self.existing_archive()
+        source = self.write_log("growing.log", b"closed\n", age_seconds=7_200)
+        self.archiver(prune=False).run()
+        self.back_up()
+        real = LogArchiver._flush_archive
+
+        def append_then_flush(archiver, destinations):
+            with source.open("ab") as stream:
+                stream.write(b"late write\n")
+            real(archiver, destinations)
+
+        with patch.object(LogArchiver, "_flush_archive", autospec=True, side_effect=append_then_flush):
+            result = self.archiver().run()
+
+        self.assertEqual((result.pruned, result.failures), (0, 1))
+        self.assertEqual(source.read_bytes(), b"closed\nlate write\n")
+
+    def test_prune_keeps_every_copy_unless_the_backup_is_on_its_mounted_volume(self) -> None:
+        self.existing_archive()
+        source = self.write_log("mounted.log", b"closed\n", age_seconds=7_200)
+        self.archiver(prune=False).run()
+        self.back_up()
+        innie = self.root / "backups"
+        elsewhere = self.root / "elsewhere"
+        mounted = {Path(os.path.realpath(self.root))}
+
+        def archiver() -> LogArchiver:
+            return self.archiver(require_mounted_destination=True, backup_mount=innie)
+
+        with patch.object(type(self.root), "is_mount", lambda path: Path(os.path.realpath(path)) in mounted):
+            unmounted = archiver().run()
+            mounted.add(Path(os.path.realpath(innie)))
+            self.backup.rename(elsewhere)
+            self.backup.symlink_to(elsewhere, target_is_directory=True)
+            off_the_volume = archiver().run()
+            self.backup.unlink()
+            elsewhere.rename(self.backup)
+            control = archiver().run()
+
+        for result in (unmounted, off_the_volume):
+            self.assertEqual((result.pruned, result.failures), (0, 1))
+        self.assertEqual((control.pruned, control.failures), (1, 0))
+        self.assertFalse(source.exists())
+
+    def test_prune_reads_every_committed_day(self) -> None:
+        self.existing_archive()
+        sources = [self.write_log("today.log", b"one\n", age_seconds=7_200),
+                   self.write_log("yesterday.log", b"two\n", age_seconds=7_200 + 86_400)]
+        self.archiver(prune=False).run()
+        self.back_up()
+        self.assertEqual(len(list(self.backup.glob("*.sha256"))), 2)
+
+        self.assertEqual(self.archiver().run().pruned, 2)
+        self.assertFalse(any(source.exists() for source in sources))
 
     def test_archive_directory_outside_the_archive_root_is_refused(self) -> None:
         self.existing_archive()

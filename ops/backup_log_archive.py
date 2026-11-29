@@ -245,7 +245,9 @@ def write_part(config: Config, day: str, members: list[tuple[str, str]]) -> Path
 
     The ciphertext and .members are durable under their final names before the
     .sha256 marker is published, so a crash never leaves a marker without them.
-    On failure, every file this call created is removed; the marker never is.
+    A failure before the marker is linked removes every file this call created.
+    Once the marker exists the part is committed and stays, because an archive
+    run may already have removed Mac copies on its strength.
     """
     base = config.backup_root / f"{day}.part{next_part_number(config.backup_root, day):02d}"
     cipher = Path(str(base) + ".tar.zst.age")
@@ -293,7 +295,12 @@ def write_part(config: Config, day: str, members: list[tuple[str, str]]) -> Path
         commit_partial = Path(str(base) + ".sha256.partial")
         write_exclusive(commit_partial, f"{sha256_file(cipher)}  {cipher.name}\n")
         created.append(commit_partial)
-        publish(commit_partial, Path(str(base) + ".sha256"))
+        fsync_path(commit_partial)
+        os.link(commit_partial, Path(str(base) + ".sha256"))
+        # Committed: from here on a failure may remove only the staging name.
+        created = [commit_partial]
+        os.unlink(commit_partial)
+        fsync_path(base.parent)
     except BaseException:
         for path in created:
             try:

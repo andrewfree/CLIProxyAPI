@@ -409,8 +409,9 @@ class LogArchiver:
         # Device numbers can change on reattachment, so keep them in memory only.
         return VerifiedCopy(fingerprint[1:], relative, archived_fingerprint[1:]), destination, source_digest
 
-    def _committed_backup(self, days: set[str], result: ArchiveResult) -> dict[str, set[str]] | None:
-        """Map each archive path in a committed encrypted backup part of these days to its SHA-256s.
+    def _committed_backup(self, days: set[str], result: ArchiveResult) -> dict[str, dict[str, Path]] | None:
+        """Map each archive path in a committed encrypted backup part of these days
+        to its SHA-256s, each with the part that holds it.
 
         Returns None, keeping every Mac copy, when the backup cannot be read.
         """
@@ -424,11 +425,11 @@ class LogArchiver:
                     raise OSError(f"{mount_path} is not mounted")
                 if not root.is_dir() or not root.resolve(strict=True).is_relative_to(mount_path):
                     raise OSError(f"{root} is missing or not on {mount_path}")
-                members: dict[str, set[str]] = {}
+                members: dict[str, dict[str, Path]] = {}
                 for day in sorted(days):
                     for base in committed_parts(root, day):
                         for digest, relative in read_members(base):
-                            members.setdefault(relative, set()).add(digest)
+                            members.setdefault(relative, {}).setdefault(digest, base)
                 return members
             except (OSError, ValueError, BackupError) as error:
                 reason = f"cannot read the encrypted backup: {error}"
@@ -452,14 +453,25 @@ class LogArchiver:
         fsync_path(root, strict=True)
         fsync_path(self._manifest_path, strict=True)
 
-    def _prune(self, archived: list[tuple[Path, FileFingerprint, Path]], result: ArchiveResult) -> None:
+    def _flush_backup(self, parts: set[Path]) -> None:
+        # Innie is an SD card. Force each part this run relies on to the card
+        # rather than trust how the backup job flushed it. A part that has gone
+        # since it was read fails to open, which keeps every Mac copy.
+        for base in sorted(parts):
+            for suffix in (".tar.zst.age", ".members", ".sha256"):
+                fsync_path(Path(f"{base}{suffix}"), strict=True)
+        fsync_path(self.config.backup_root, strict=True)
+
+    def _prune(self, archived: list[tuple[Path, FileFingerprint, Path, Path]], result: ArchiveResult) -> None:
         try:
-            self._flush_archive([destination for _, _, destination in archived])
+            self._flush_archive([destination for _, _, destination, _ in archived])
+            self._flush_backup({part for *_, part in archived})
         except OSError as error:
             result.failures += 1
-            self.logger.error("Kept %d local log(s): cannot flush the archive to disk: %s", len(archived), error)
+            self.logger.error("Kept %d local log(s): cannot flush the archive and its encrypted backup to disk: %s",
+                              len(archived), error)
             return
-        for source, fingerprint, _ in archived:
+        for source, fingerprint, _, _ in archived:
             try:
                 if self._fingerprint(source) != fingerprint:
                     raise OSError("source changed before local prune")
@@ -521,7 +533,17 @@ class LogArchiver:
             if committed:
                 names = {COLLISION_SUFFIX.sub("", relative) for relative in committed}
                 backed_up = {source.name for source, relative in relatives.items() if relative in names}
-        archived: list[tuple[Path, FileFingerprint, Path]] = []
+            if backed_up:
+                try:
+                    # A disk that refuses F_FULLFSYNC refuses it for every file.
+                    # Finding out before hashing keeps waiting logs on the index.
+                    fsync_path(self.config.archive_root, strict=True)
+                    fsync_path(self.config.backup_root, strict=True)
+                except OSError as error:
+                    result.failures += 1
+                    self.logger.error("Kept every Mac copy this run: cannot flush to disk: %s", error)
+                    backed_up = set()
+        archived: list[tuple[Path, FileFingerprint, Path, Path]] = []
         for source in candidates:
             cached = verified.pop(source.name, None)
             try:
@@ -535,8 +557,9 @@ class LogArchiver:
                 copy, destination, digest = self._archive_one(source, fingerprint, result)
                 # Two copies must remain: the verified Storage copy and the same
                 # bytes in a committed encrypted backup part.
-                if prunable and digest in committed.get(copy.relative, ()):
-                    archived.append((source, fingerprint, destination))
+                part = committed.get(copy.relative, {}).get(digest) if prunable else None
+                if part is not None:
+                    archived.append((source, fingerprint, destination, part))
                 elif index_path is not None:
                     verified[source.name] = copy
             except OSError as error:
