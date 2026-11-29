@@ -175,8 +175,11 @@ def create_exclusive(path: Path) -> int:
     return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 
 
-def write_exclusive(path: Path, text: str) -> None:
-    with os.fdopen(create_exclusive(path), "w", encoding="utf-8") as stream:
+def write_exclusive(path: Path, text: str, created: list[Path]) -> None:
+    """Create path exclusively and write text, recording path in created before the write."""
+    fd = create_exclusive(path)
+    created.append(path)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
         stream.write(text)
 
 
@@ -291,12 +294,10 @@ def write_part(config: Config, day: str, members: list[tuple[str, str]]) -> Path
         publish(partial, cipher)
         created.append(cipher)
         members_partial = Path(str(base) + ".members.partial")
-        write_exclusive(members_partial, "".join(f"{d}  {r}\n" for d, r in members))
-        created.append(members_partial)
+        write_exclusive(members_partial, "".join(f"{d}  {r}\n" for d, r in members), created)
         publish(members_partial, Path(str(base) + ".members"))
         created.append(Path(str(base) + ".members"))
-        write_exclusive(commit_partial, f"{sha256_file(cipher)}  {cipher.name}\n")
-        created.append(commit_partial)
+        write_exclusive(commit_partial, f"{sha256_file(cipher)}  {cipher.name}\n", created)
         fsync_path(commit_partial)
         os.link(commit_partial, marker)
         os.unlink(commit_partial)
@@ -304,18 +305,24 @@ def write_part(config: Config, day: str, members: list[tuple[str, str]]) -> Path
     except BaseException as error:
         # Ask the disk whether the marker is linked, so an interrupt during
         # the link is covered too. A marker that cannot be checked counts as
-        # linked: keeping an uncommitted part costs only space.
+        # linked: keeping an uncommitted part costs only space. os.lstat is
+        # used because Path.exists returns False on any error from Python 3.14.
         try:
-            committed = marker.exists()
+            os.lstat(marker)
+            state = "is committed"
+        except FileNotFoundError:
+            state = None
         except OSError:
-            committed = True
-        for path in [commit_partial] if committed else created:
+            state = "may be committed"
+        for path in [commit_partial] if state else created:
             try:
                 path.unlink()
             except FileNotFoundError:
                 pass
-        if committed and isinstance(error, Exception):
-            raise BackupError(f"{base.name} is committed, but finishing it failed: {error}") from error
+            except OSError as cleanup_error:
+                log.warning("Could not remove %s: %s", path.name, cleanup_error)
+        if state and isinstance(error, Exception):
+            raise BackupError(f"{base.name} {state}, but finishing it failed: {error}") from error
         raise
     return base
 

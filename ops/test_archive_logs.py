@@ -309,17 +309,19 @@ class LogArchiverTest(unittest.TestCase):
                    self.write_log("yesterday.log", b"two\n", age_seconds=7_200 + 86_400)]
         self.archiver(prune=False).run()
         self.back_up()
-        last = sorted(self.backup.glob("*.tar.zst.age"))[-1]
+        parts = sorted(self.backup.glob("*.tar.zst.age"))
+        self.assertEqual(len(parts), 2)
+        for failing in parts:
+            with self.subTest(part=failing.name):
+                def fail_on_one_part(path: Path, *, strict: bool = False, failing: Path = failing) -> None:
+                    if path == failing:
+                        raise OSError("card error")
 
-        def fail_on_the_last_part(path: Path, *, strict: bool = False) -> None:
-            if path == last:
-                raise OSError("card error")
+                with patch.object(archive_logs, "fsync_path", side_effect=fail_on_one_part):
+                    result = self.archiver().run()
 
-        with patch.object(archive_logs, "fsync_path", side_effect=fail_on_the_last_part):
-            result = self.archiver().run()
-
-        self.assertEqual((result.pruned, result.failures), (0, 1))
-        self.assertTrue(all(source.exists() for source in sources))
+                self.assertEqual((result.pruned, result.failures), (0, 1))
+                self.assertTrue(all(source.exists() for source in sources))
 
     def test_prune_uses_f_fullfsync_and_keeps_the_copy_when_it_fails(self) -> None:
         self.existing_archive()
