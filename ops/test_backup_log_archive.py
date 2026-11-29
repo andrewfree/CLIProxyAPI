@@ -1,4 +1,5 @@
 import datetime
+import errno
 import functools
 import hashlib
 import os
@@ -206,6 +207,131 @@ class BackupTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             backup.publish(partial, final)
         self.assertEqual(final.read_text(), "committed")
+
+    def test_a_failure_after_the_marker_keeps_the_committed_part(self):
+        # An archive run may remove Mac copies as soon as the marker exists.
+        self.add("2026-11-22", "a.log", b"alpha")
+        marker = self.backup_root / "2026-11-22.part01.sha256"
+        real = backup.fsync_path
+
+        def flush(path, **kwargs):
+            if path == self.backup_root and marker.exists():
+                raise OSError("injected folder flush failure")
+            real(path, **kwargs)
+
+        with mock.patch.object(backup, "fsync_path", side_effect=flush):
+            with self.assertRaisesRegex(backup.BackupError,
+                                        "1 day\\(s\\) failed: 2026-11-22: 2026-11-22.part01 is committed"):
+                backup.back_up(self.config, TODAY)
+        self.assertEqual(self.parts("2026-11-22"), ["2026-11-22.part01"])
+        self.assertEqual(list(self.backup_root.glob("*.partial")), [])
+        self.assertEqual(backup.back_up(self.config, TODAY), {"parts_written": 0, "files_written": 0})
+
+    def test_an_interrupt_as_the_marker_is_linked_keeps_the_part(self):
+        self.add("2026-11-22", "a.log", b"alpha")
+        real = os.link
+
+        def link_then_interrupt(source, target, *args, **kwargs):
+            real(source, target, *args, **kwargs)
+            if str(target).endswith(".sha256"):
+                raise KeyboardInterrupt
+
+        with mock.patch.object(backup.os, "link", side_effect=link_then_interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                backup.back_up(self.config, TODAY)
+        self.assertEqual(self.parts("2026-11-22"), ["2026-11-22.part01"])
+        self.assertEqual(list(self.backup_root.glob("*.partial")), [])
+
+    def test_each_file_is_flushed_before_it_is_linked_and_the_folder_after(self):
+        self.add("2026-11-22", "a.log", b"alpha")
+        events = []
+        real_flush, real_link = backup.fsync_path, os.link
+
+        def flush(path, **kwargs):
+            events.append(("flush", Path(path).name))
+            real_flush(path, **kwargs)
+
+        def link(source, target, *args, **kwargs):
+            events.append(("link", Path(target).name))
+            real_link(source, target, *args, **kwargs)
+
+        with (mock.patch.object(backup, "fsync_path", side_effect=flush),
+              mock.patch.object(backup.os, "link", side_effect=link)):
+            backup.back_up(self.config, TODAY)
+        links = []
+        for suffix in (".tar.zst.age", ".members", ".sha256"):
+            name = "2026-11-22.part01" + suffix
+            links.append(events.index(("link", name)))
+            self.assertLess(events.index(("flush", name + ".partial")), links[-1])
+        # The folder is flushed after each link, before the next file is published.
+        folder = [index for index, event in enumerate(events) if event == ("flush", self.backup_root.name)]
+        for start, end in zip(links, links[1:] + [len(events)]):
+            self.assertTrue(any(start < index < end for index in folder), events[start:end])
+
+    def test_a_marker_that_cannot_be_checked_keeps_the_part(self):
+        # Path.exists returns False on any error from Python 3.14, so this
+        # checks the marker with os.lstat; EIO there must not delete the part.
+        self.add("2026-11-22", "a.log", b"alpha")
+        marker = self.backup_root / "2026-11-22.part01.sha256"
+        real_flush, real_lstat = backup.fsync_path, os.lstat
+
+        def flush(path, **kwargs):
+            if path == self.backup_root and marker.exists():
+                raise OSError(errno.EIO, "injected folder flush failure")
+            real_flush(path, **kwargs)
+
+        def lstat(path, *args, **kwargs):
+            if Path(path) == marker:
+                raise OSError(errno.EIO, "injected stat failure")
+            return real_lstat(path, *args, **kwargs)
+
+        with (mock.patch.object(backup, "fsync_path", side_effect=flush),
+              mock.patch.object(backup.os, "lstat", side_effect=lstat)):
+            with self.assertRaisesRegex(backup.BackupError, "2026-11-22.part01 may be committed"):
+                backup.back_up(self.config, TODAY)
+        self.assertEqual(self.parts("2026-11-22"), ["2026-11-22.part01"])
+
+    def test_a_failing_cleanup_still_reports_the_committed_part(self):
+        self.add("2026-11-22", "a.log", b"alpha")
+        real = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if str(path).endswith(".sha256.partial"):
+                raise OSError(errno.EIO, "injected unlink failure")
+            real(path, *args, **kwargs)
+
+        with mock.patch.object(backup.os, "unlink", side_effect=unlink):
+            with self.assertRaisesRegex(backup.BackupError, "2026-11-22.part01 is committed"):
+                backup.back_up(self.config, TODAY)
+        self.assertEqual(self.parts("2026-11-22"), ["2026-11-22.part01"])
+
+    def test_a_marker_link_that_fails_removes_the_whole_part(self):
+        self.add("2026-11-22", "a.log", b"alpha")
+        real = os.link
+
+        def link(source, target, *args, **kwargs):
+            if str(target).endswith(".sha256"):
+                raise OSError(errno.EIO, "injected link failure")
+            real(source, target, *args, **kwargs)
+
+        with mock.patch.object(backup.os, "link", side_effect=link):
+            with self.assertRaisesRegex(backup.BackupError, "injected link failure"):
+                backup.back_up(self.config, TODAY)
+        self.assertEqual(list(self.backup_root.glob("2026-11-22.part01*")), [])
+
+    def test_a_staging_file_whose_write_fails_is_removed(self):
+        self.add("2026-11-22", "a.log", b"alpha")
+        real = os.fdopen
+
+        def full_card(fd, *args, **kwargs):
+            stream = real(fd, *args, **kwargs)
+            stream.write = mock.Mock(side_effect=OSError(errno.ENOSPC, "injected full card"))
+            return stream
+
+        with mock.patch.object(backup.os, "fdopen", side_effect=full_card):
+            with self.assertRaisesRegex(backup.BackupError, "injected full card"):
+                backup.back_up(self.config, TODAY)
+        self.assertEqual(list(self.backup_root.glob("2026-11-22.part01*")), [])
 
     def test_runs_from_any_checkout_share_one_lock(self):
         import fcntl

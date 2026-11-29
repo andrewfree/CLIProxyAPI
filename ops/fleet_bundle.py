@@ -340,7 +340,7 @@ def verify_bundle(host, manifest, launchers):
         for label, script in JOBS.items():
             arguments = ["/opt/homebrew/bin/python3", str(root / script)]
             if script == "archive_logs.py":
-                arguments.append("--archive-only")
+                arguments.append("--prune")
             try:
                 with (home / "Library/LaunchAgents" / (label + ".plist")).open("rb") as stream:
                     job = plistlib.load(stream)

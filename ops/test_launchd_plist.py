@@ -45,7 +45,7 @@ class LaunchdPlistTest(unittest.TestCase):
         self.assertEqual(
             plist["ProgramArguments"],
             ["/opt/homebrew/bin/python3", str(Path(self.host["bundle_root"]) / "archive_logs.py"),
-             "--archive-only"],
+             "--prune"],
         )
         environment = plist["EnvironmentVariables"]
         self.assertEqual(

@@ -150,8 +150,12 @@ class HashingReader:
         return data
 
 
-def fsync_path(path: Path) -> None:
-    """Flush a file or directory to the device (F_FULLFSYNC on macOS)."""
+def fsync_path(path: Path, *, strict: bool = False) -> None:
+    """Flush a file or directory to the device (F_FULLFSYNC on macOS).
+
+    With strict=True a failing F_FULLFSYNC raises instead of falling back to
+    fsync, which on macOS leaves the drive's write cache alone.
+    """
     fd = os.open(path, os.O_RDONLY)
     try:
         full = getattr(fcntl, "F_FULLFSYNC", None)
@@ -160,7 +164,8 @@ def fsync_path(path: Path) -> None:
                 fcntl.fcntl(fd, full)
                 return
             except OSError:
-                pass
+                if strict:
+                    raise
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -170,8 +175,11 @@ def create_exclusive(path: Path) -> int:
     return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 
 
-def write_exclusive(path: Path, text: str) -> None:
-    with os.fdopen(create_exclusive(path), "w", encoding="utf-8") as stream:
+def write_exclusive(path: Path, text: str, created: list[Path]) -> None:
+    """Create path exclusively and write text, recording path in created before the write."""
+    fd = create_exclusive(path)
+    created.append(path)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
         stream.write(text)
 
 
@@ -240,11 +248,16 @@ def write_part(config: Config, day: str, members: list[tuple[str, str]]) -> Path
 
     The ciphertext and .members are durable under their final names before the
     .sha256 marker is published, so a crash never leaves a marker without them.
-    On failure, every file this call created is removed; the marker never is.
+    A failure before the marker is linked removes every file this call created.
+    Once the marker exists the part is committed and stays, even when a later
+    step fails or the run is interrupted, because an archive run may already
+    have removed Mac copies on its strength.
     """
     base = config.backup_root / f"{day}.part{next_part_number(config.backup_root, day):02d}"
     cipher = Path(str(base) + ".tar.zst.age")
     partial = Path(str(cipher) + ".partial")
+    marker = Path(str(base) + ".sha256")
+    commit_partial = Path(str(marker) + ".partial")
     created: list[Path] = []
     try:
         fd = create_exclusive(partial)
@@ -281,20 +294,35 @@ def write_part(config: Config, day: str, members: list[tuple[str, str]]) -> Path
         publish(partial, cipher)
         created.append(cipher)
         members_partial = Path(str(base) + ".members.partial")
-        write_exclusive(members_partial, "".join(f"{d}  {r}\n" for d, r in members))
-        created.append(members_partial)
+        write_exclusive(members_partial, "".join(f"{d}  {r}\n" for d, r in members), created)
         publish(members_partial, Path(str(base) + ".members"))
         created.append(Path(str(base) + ".members"))
-        commit_partial = Path(str(base) + ".sha256.partial")
-        write_exclusive(commit_partial, f"{sha256_file(cipher)}  {cipher.name}\n")
-        created.append(commit_partial)
-        publish(commit_partial, Path(str(base) + ".sha256"))
-    except BaseException:
-        for path in created:
+        write_exclusive(commit_partial, f"{sha256_file(cipher)}  {cipher.name}\n", created)
+        fsync_path(commit_partial)
+        os.link(commit_partial, marker)
+        os.unlink(commit_partial)
+        fsync_path(base.parent)
+    except BaseException as error:
+        # Ask the disk whether the marker is linked, so an interrupt during
+        # the link is covered too. A marker that cannot be checked counts as
+        # linked: keeping an uncommitted part costs only space. os.lstat is
+        # used because Path.exists returns False on any error from Python 3.14.
+        try:
+            os.lstat(marker)
+            state = "is committed"
+        except FileNotFoundError:
+            state = None
+        except OSError:
+            state = "may be committed"
+        for path in [commit_partial] if state else created:
             try:
                 path.unlink()
             except FileNotFoundError:
                 pass
+            except OSError as cleanup_error:
+                log.warning("Could not remove %s: %s", path.name, cleanup_error)
+        if state and isinstance(error, Exception):
+            raise BackupError(f"{base.name} {state}, but finishing it failed: {error}") from error
         raise
     return base
 
