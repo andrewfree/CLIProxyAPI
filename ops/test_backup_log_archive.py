@@ -219,11 +219,48 @@ class BackupTest(unittest.TestCase):
             real(path, **kwargs)
 
         with mock.patch.object(backup, "fsync_path", side_effect=flush):
-            with self.assertRaisesRegex(backup.BackupError, "1 day\\(s\\) failed: 2026-11-22"):
+            with self.assertRaisesRegex(backup.BackupError,
+                                        "1 day\\(s\\) failed: 2026-11-22: 2026-11-22.part01 is committed"):
                 backup.back_up(self.config, TODAY)
         self.assertEqual(self.parts("2026-11-22"), ["2026-11-22.part01"])
         self.assertEqual(list(self.backup_root.glob("*.partial")), [])
         self.assertEqual(backup.back_up(self.config, TODAY), {"parts_written": 0, "files_written": 0})
+
+    def test_an_interrupt_as_the_marker_is_linked_keeps_the_part(self):
+        self.add("2026-11-22", "a.log", b"alpha")
+        real = os.link
+
+        def link_then_interrupt(source, target, *args, **kwargs):
+            real(source, target, *args, **kwargs)
+            if str(target).endswith(".sha256"):
+                raise KeyboardInterrupt
+
+        with mock.patch.object(backup.os, "link", side_effect=link_then_interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                backup.back_up(self.config, TODAY)
+        self.assertEqual(self.parts("2026-11-22"), ["2026-11-22.part01"])
+        self.assertEqual(list(self.backup_root.glob("*.partial")), [])
+
+    def test_each_file_is_flushed_before_it_is_linked_and_the_folder_after(self):
+        self.add("2026-11-22", "a.log", b"alpha")
+        events = []
+        real_flush, real_link = backup.fsync_path, os.link
+
+        def flush(path, **kwargs):
+            events.append(("flush", Path(path).name))
+            real_flush(path, **kwargs)
+
+        def link(source, target, *args, **kwargs):
+            events.append(("link", Path(target).name))
+            real_link(source, target, *args, **kwargs)
+
+        with (mock.patch.object(backup, "fsync_path", side_effect=flush),
+              mock.patch.object(backup.os, "link", side_effect=link)):
+            backup.back_up(self.config, TODAY)
+        for suffix in (".tar.zst.age", ".members", ".sha256"):
+            name = "2026-11-22.part01" + suffix
+            self.assertLess(events.index(("flush", name + ".partial")), events.index(("link", name)))
+        self.assertEqual(events[-1], ("flush", self.backup_root.name))
 
     def test_runs_from_any_checkout_share_one_lock(self):
         import fcntl

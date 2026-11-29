@@ -519,7 +519,7 @@ class LogArchiver:
             self.logger.error("Cannot check archive state: %s", error)
             return result
         verified = {name: copy for name, copy in (previous or {}).items() if name in source_names}
-        committed: dict[str, set[str]] | None = None
+        committed: dict[str, dict[str, Path]] | None = None
         backed_up: set[str] = set()
         if self.config.prune:
             relatives = {}

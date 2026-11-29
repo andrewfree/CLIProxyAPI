@@ -291,11 +291,35 @@ class LogArchiverTest(unittest.TestCase):
         kept = self.write_log("kept.log", b"three\n", age_seconds=7_200)
         self.archiver(prune=False).run()
         self.back_up()
-        with patch.object(archive_logs, "fsync_path", side_effect=OSError("device gone")):
+
+        # Only the Storage copy fails, so the check before hashing passes.
+        def fail_on_the_copy(path: Path, *, strict: bool = False) -> None:
+            if path.name == "kept.log":
+                raise OSError("device gone")
+
+        with patch.object(archive_logs, "fsync_path", side_effect=fail_on_the_copy):
             result = self.archiver().run()
 
         self.assertEqual((result.pruned, result.failures), (0, 1))
         self.assertTrue(kept.exists())
+
+    def test_prune_keeps_every_copy_when_any_relied_on_part_cannot_be_flushed(self) -> None:
+        self.existing_archive()
+        sources = [self.write_log("today.log", b"one\n", age_seconds=7_200),
+                   self.write_log("yesterday.log", b"two\n", age_seconds=7_200 + 86_400)]
+        self.archiver(prune=False).run()
+        self.back_up()
+        last = sorted(self.backup.glob("*.tar.zst.age"))[-1]
+
+        def fail_on_the_last_part(path: Path, *, strict: bool = False) -> None:
+            if path == last:
+                raise OSError("card error")
+
+        with patch.object(archive_logs, "fsync_path", side_effect=fail_on_the_last_part):
+            result = self.archiver().run()
+
+        self.assertEqual((result.pruned, result.failures), (0, 1))
+        self.assertTrue(all(source.exists() for source in sources))
 
     def test_prune_uses_f_fullfsync_and_keeps_the_copy_when_it_fails(self) -> None:
         self.existing_archive()
@@ -311,14 +335,17 @@ class LogArchiverTest(unittest.TestCase):
             return fd
 
         full = 0x33
+        (copy,) = (self.archive / "requests").rglob("synced.log")
         for label, failing in (("failing", True), ("working", False)):
             with self.subTest(case=label):
                 calls = []
 
+                # Only the Storage copy refuses, so the check before hashing
+                # passes and the flush before removal is the one that fails.
                 def fake_fcntl(fd, command, *args):
                     if command == full:
                         calls.append(opened.get(fd))
-                        if failing:
+                        if failing and opened.get(fd) == copy:
                             raise OSError(25, "not supported by this bridge")
                         return 0
                     raise AssertionError(f"unexpected fcntl command {command}")
@@ -328,13 +355,13 @@ class LogArchiverTest(unittest.TestCase):
                       patch.object(backup_log_archive.os, "open", side_effect=record_open)):
                     result = self.archiver().run()
 
+                self.assertIn(copy, calls)
                 if failing:
                     self.assertEqual((result.pruned, result.failures), (0, 1))
                     self.assertTrue(source.exists())
                 else:
                     self.assertEqual((result.pruned, result.failures), (1, 0))
                     self.assertFalse(source.exists())
-                    (copy,) = (self.archive / "requests").rglob("synced.log")
                     for path in (copy, copy.parent, self.archive / "SHA256SUMS",
                                  *self.backup.glob("*.part*"), self.backup):
                         self.assertIn(path, calls)
@@ -345,14 +372,20 @@ class LogArchiverTest(unittest.TestCase):
         self.archiver(prune=False).run()
         self.back_up()
 
-        with (patch.object(archive_logs, "fsync_path", side_effect=OSError("F_FULLFSYNC refused")),
-              patch.object(LogArchiver, "_sha256", wraps=LogArchiver._sha256) as sha256):
-            results = [self.archiver().run() for _ in range(2)]
+        for label, refusing in (("Storage", self.archive), ("Innie", self.backup)):
+            with self.subTest(disk=label):
+                def refuse(path: Path, *, strict: bool = False, refusing: Path = refusing) -> None:
+                    if path == refusing:
+                        raise OSError("F_FULLFSYNC refused")
 
-        sha256.assert_not_called()
-        for result in results:
-            self.assertEqual((result.skipped_by_index, result.pruned, result.failures), (1, 0, 1))
-        self.assertTrue(source.exists())
+                with (patch.object(archive_logs, "fsync_path", side_effect=refuse),
+                      patch.object(LogArchiver, "_sha256", wraps=LogArchiver._sha256) as sha256):
+                    results = [self.archiver().run() for _ in range(2)]
+
+                sha256.assert_not_called()
+                for result in results:
+                    self.assertEqual((result.skipped_by_index, result.pruned, result.failures), (1, 0, 1))
+                self.assertTrue(source.exists())
 
     def test_prune_keeps_the_copy_when_its_backup_part_goes_before_removal(self) -> None:
         self.existing_archive()

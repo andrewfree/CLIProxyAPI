@@ -246,12 +246,15 @@ def write_part(config: Config, day: str, members: list[tuple[str, str]]) -> Path
     The ciphertext and .members are durable under their final names before the
     .sha256 marker is published, so a crash never leaves a marker without them.
     A failure before the marker is linked removes every file this call created.
-    Once the marker exists the part is committed and stays, because an archive
-    run may already have removed Mac copies on its strength.
+    Once the marker exists the part is committed and stays, even when a later
+    step fails or the run is interrupted, because an archive run may already
+    have removed Mac copies on its strength.
     """
     base = config.backup_root / f"{day}.part{next_part_number(config.backup_root, day):02d}"
     cipher = Path(str(base) + ".tar.zst.age")
     partial = Path(str(cipher) + ".partial")
+    marker = Path(str(base) + ".sha256")
+    commit_partial = Path(str(marker) + ".partial")
     created: list[Path] = []
     try:
         fd = create_exclusive(partial)
@@ -292,21 +295,27 @@ def write_part(config: Config, day: str, members: list[tuple[str, str]]) -> Path
         created.append(members_partial)
         publish(members_partial, Path(str(base) + ".members"))
         created.append(Path(str(base) + ".members"))
-        commit_partial = Path(str(base) + ".sha256.partial")
         write_exclusive(commit_partial, f"{sha256_file(cipher)}  {cipher.name}\n")
         created.append(commit_partial)
         fsync_path(commit_partial)
-        os.link(commit_partial, Path(str(base) + ".sha256"))
-        # Committed: from here on a failure may remove only the staging name.
-        created = [commit_partial]
+        os.link(commit_partial, marker)
         os.unlink(commit_partial)
         fsync_path(base.parent)
-    except BaseException:
-        for path in created:
+    except BaseException as error:
+        # Ask the disk whether the marker is linked, so an interrupt during
+        # the link is covered too. A marker that cannot be checked counts as
+        # linked: keeping an uncommitted part costs only space.
+        try:
+            committed = marker.exists()
+        except OSError:
+            committed = True
+        for path in [commit_partial] if committed else created:
             try:
                 path.unlink()
             except FileNotFoundError:
                 pass
+        if committed and isinstance(error, Exception):
+            raise BackupError(f"{base.name} is committed, but finishing it failed: {error}") from error
         raise
     return base
 
