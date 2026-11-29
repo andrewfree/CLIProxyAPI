@@ -610,8 +610,8 @@ refresh ([README.md](README.md#oauth-health-and-reauthentication)).
 cleaner deletes without verifying an archive first. A separate job copies closed logs to an
 archive drive and verifies them by SHA-256. It pruned verified copies until November 22, then
 ran `--archive-only` and kept every Mac copy, which reached 25.4 GiB by November 28. On
-November 29 Andrew chose to prune each Mac copy again once its Storage copy verifies, with
-`--prune`. Until November 18 the archive was on
+November 29 Andrew chose to prune again with `--prune`, but only once the same bytes are both
+on Storage and in a committed encrypted backup part on Innie, so two copies always remain. Until November 18 the archive was on
 TheCloud. That NAS share filled up, so nothing was archived or pruned and the Mac data volume fell
 to about 6 GiB free. Andrew chose Innie, a local drive, on November 18, and moved the archive to
 Storage on November 25 ([README.md](README.md#log-retention)). The T9 drive, which shares Storage's

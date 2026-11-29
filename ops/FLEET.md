@@ -190,7 +190,7 @@ rm -f ops/runtime/watchdog.pause
 **Mac rollback safety.** Before any bundle rollback, disable the log archive
 job and unload it if loaded. Stop if either operation fails. The shipped
 job passes `--prune`: Andrew chose on November 29, 2026 to remove each Mac
-copy once its Storage copy verifies. A rollback to a bundle from November 22
+copy only once its Storage copy and the encrypted Innie backup both hold it. A rollback to a bundle from November 22
 to 28 passes `--archive-only` and keeps every Mac copy again. Keep the job
 disabled and unloaded when the rollback bundle's archive plist passes neither
 flag. Those bundles predate November 22, and their job pruned by default

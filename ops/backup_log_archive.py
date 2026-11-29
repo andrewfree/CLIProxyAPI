@@ -150,8 +150,12 @@ class HashingReader:
         return data
 
 
-def fsync_path(path: Path) -> None:
-    """Flush a file or directory to the device (F_FULLFSYNC on macOS)."""
+def fsync_path(path: Path, *, strict: bool = False) -> None:
+    """Flush a file or directory to the device (F_FULLFSYNC on macOS).
+
+    With strict=True a failing F_FULLFSYNC raises instead of falling back to
+    fsync, which on macOS leaves the drive's write cache alone.
+    """
     fd = os.open(path, os.O_RDONLY)
     try:
         full = getattr(fcntl, "F_FULLFSYNC", None)
@@ -160,7 +164,8 @@ def fsync_path(path: Path) -> None:
                 fcntl.fcntl(fd, full)
                 return
             except OSError:
-                pass
+                if strict:
+                    raise
         os.fsync(fd)
     finally:
         os.close(fd)

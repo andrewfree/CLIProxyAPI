@@ -536,35 +536,43 @@ Each new copy is SHA-256 verified and recorded in the append-only `SHA256SUMS`
 manifest. The command keeps local copies by default. `--archive-only` explicitly
 selects that mode, and `--prune` explicitly allows deletion after verification.
 The flags are mutually exclusive. The scheduled job passes `--prune`. Andrew
-chose on November 29, 2026 to remove each Mac copy once its archive copy
-verifies. From November 22 the job ran `--archive-only`, and by November 28
-`~/cliproxy/logs` had grown to 25.4 GiB. A prune run ignores the index and hashes
-each eligible file and its archive copy. It deletes Mac copies only after all of
-these hold:
+chose on November 29, 2026 to remove each Mac copy only while two other copies
+remain: the Storage copy and the [encrypted backup](#encrypted-backup-of-the-archive)
+on Innie. From November 22 the job ran `--archive-only`, and by November 28
+`~/cliproxy/logs` had grown to 25.4 GiB.
+
+Every run archives each closed log at least an hour old
+(`CLIPROXY_LOG_MIN_AGE_SECONDS`, 3600) as before. A prune run then deletes a
+Mac copy only after all of these hold:
 
 - the archive root and `SHA256SUMS` already exist on the mounted volume (a prune
   run never creates them, so a different disk mounted as Storage is refused);
-- every archive directory resolves inside the archive root;
-- each copy is published and recorded in `SHA256SUMS`;
-- `ops/runtime/log-backup-last-success` shows an encrypted backup within the last
-  36 hours;
-- every new copy, its directories and `SHA256SUMS` are flushed with
-  `F_FULLFSYNC`, which empties the USB drive's write cache; plain `fsync` on
-  macOS does not.
+- the run creates each archive folder level itself and refuses symlinks, so no
+  copy or folder can end up outside the archive root;
+- the file and its Storage copy hash to the same SHA-256 in this run, and the
+  copy is recorded in `SHA256SUMS`;
+- that exact archive path, with that SHA-256, is listed in the `.members` file
+  of a committed encrypted backup part on Innie (`.tar.zst.age`, `.members` and
+  `.sha256` all present), read from `CLIPROXY_LOG_BACKUP_ROOT` on the mounted
+  `CLIPROXY_LOG_BACKUP_MOUNT` (the backup job's own defaults);
+- every copy about to lose its Mac twin, its folders and `SHA256SUMS` are
+  flushed with `F_FULLFSYNC`, which empties the USB drive's write cache. A
+  failing `F_FULLFSYNC` keeps the Mac copy; it never falls back to plain `fsync`.
 
-Otherwise the run keeps the Mac copies and counts a failure. This includes an
-unmounted, read-only or full Storage, a malformed `SHA256SUMS` tail, and a
-stale or missing backup record. Then `~/cliproxy/logs` grows again, and the
-only sign is `failures=` in `ops/runtime/archive.log`, because the job's output
-goes to `/dev/null`. Check `diskutil info /Volumes/Storage` for container free
-space. `CLIPROXY_LOG_MIN_AGE_SECONDS` (3600) sets both when a log is archived
-and when its Mac copy is removed. After that a log exists only on Storage
-until the [encrypted backup](#encrypted-backup-of-the-archive) commits its UTC
-day. That happens once the following UTC day has also ended, normally about
-two and a half days later. While Innie is missing or full or the backup fails,
-pruning stops within 36 hours, but the logs already pruned keep one copy until
-the backup succeeds again. Read older logs under
-`/Volumes/Storage/backups/llm-logs/cliproxy/m5/live/requests/YYYY/MM/DD/`.
+So a log stays on the Mac until the backup has packed it, which takes until the
+next 04:30 run after its UTC day and the following one have both ended: about 1.5
+to 2.5 days. There is no window with a single copy. A log that waits is checked
+through the index, so it is not hashed again every five minutes. Files that
+reach a day after its first backup part wait for the next part.
+
+The run keeps every Mac copy and counts a failure when Storage is unmounted,
+read-only or full, the `SHA256SUMS` tail is malformed, the archive root or
+manifest is missing, a flush fails, or Innie is unmounted or its backup root
+missing or unreadable. A log whose day is not backed up yet just waits, with no
+failure. Then `~/cliproxy/logs` grows again, and the only sign is `failures=` in
+`ops/runtime/archive.log`, because the job's output goes to `/dev/null`. Check
+`diskutil info /Volumes/Storage` for container free space. Read older logs
+under `/Volumes/Storage/backups/llm-logs/cliproxy/m5/live/requests/YYYY/MM/DD/`.
 Archive-only runs keep a verification index in
 `ops/runtime/archive-index.json` under the instance root. The job counts a
 file as `skipped_by_index` when the source and archive metadata still match,

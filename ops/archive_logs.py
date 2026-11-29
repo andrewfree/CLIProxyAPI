@@ -23,10 +23,12 @@ from stat import S_ISREG
 from typing import BinaryIO, Callable, NamedTuple
 
 if __package__:
-    from .backup_log_archive import fsync_path
+    from .backup_log_archive import (DEFAULT_BACKUP_MOUNT, DEFAULT_BACKUP_ROOT, BackupError,
+                                     committed_parts, fsync_path, read_members)
     from .instance_root import instance_root, MissingInstanceRoot
 else:
-    from backup_log_archive import fsync_path
+    from backup_log_archive import (DEFAULT_BACKUP_MOUNT, DEFAULT_BACKUP_ROOT, BackupError,
+                                    committed_parts, fsync_path, read_members)
     from instance_root import instance_root, MissingInstanceRoot
 
 
@@ -34,9 +36,8 @@ else:
 # (for example --check-only from ops/README.md) inspects the live destination.
 DEFAULT_ARCHIVE_ROOT = Path("/Volumes/Storage/backups/llm-logs/cliproxy/m5/live")
 DEFAULT_MOUNT_POINT = Path("/Volumes/Storage")
-# Pruning stops when the daily encrypted backup (ops/backup_log_archive.py) has
-# not succeeded for this long, so new local deletions wait for a second copy.
-MAX_BACKUP_AGE_SECONDS = 36 * 3600
+# A collision copy is stored as "<name>.sha256-<digest>" beside the first one.
+COLLISION_SUFFIX = re.compile(r"\.sha256-[0-9a-f]{64}$")
 
 FileFingerprint = tuple[int, int, int, int, int]
 CachedFileFingerprint = tuple[int, int, int, int]
@@ -58,8 +59,10 @@ class ArchiveConfig:
     prune: bool = False
     require_mounted_destination: bool = True
     index_path: Path | None = None
-    backup_success_path: Path | None = None
-    max_backup_age_seconds: int = MAX_BACKUP_AGE_SECONDS
+    # The encrypted backup (ops/backup_log_archive.py). A prune run removes a Mac
+    # copy only when that exact file is in one of its committed parts.
+    backup_root: Path | None = None
+    backup_mount: Path | None = None
 
 
 @dataclass
@@ -164,6 +167,22 @@ class LogArchiver:
         stat = source.lstat()
         day = datetime.fromtimestamp(stat.st_mtime, timezone.utc).strftime("%Y/%m/%d")
         return self.config.archive_root / "requests" / day / source.name
+
+    def _make_archive_directory(self, directory: Path) -> None:
+        # Create one level at a time and refuse symlinks, so a planted link
+        # cannot make the archive create folders or copies outside its root.
+        current = self.config.archive_root
+        for part in directory.relative_to(self.config.archive_root).parts:
+            current = current / part
+            if current.is_symlink():
+                raise OSError(f"archive folder is a symlink: {current}")
+            try:
+                current.mkdir()
+            except FileExistsError:
+                if not current.is_dir():
+                    raise OSError(f"archive path is not a folder: {current}") from None
+        if not directory.resolve(strict=True).is_relative_to(self.config.archive_root.resolve(strict=True)):
+            raise OSError(f"archive folder resolves outside the archive root: {directory}")
 
     @staticmethod
     def _valid_fingerprint(value: object, length: int) -> bool:
@@ -331,9 +350,7 @@ class LogArchiver:
         self, source: Path, source_digest: str, fingerprint: FileFingerprint
     ) -> tuple[Path, FileFingerprint, bool]:
         primary = self._destination_for(source)
-        primary.parent.mkdir(parents=True, exist_ok=True)
-        if not primary.parent.resolve(strict=True).is_relative_to(self.config.archive_root.resolve(strict=True)):
-            raise OSError(f"archive directory resolves outside the archive root: {primary.parent}")
+        self._make_archive_directory(primary.parent)
         collision = primary.with_name(f"{primary.name}.sha256-{source_digest}")
         temporary = primary.with_name(
             f".{primary.name}.partial-{os.getpid()}-{uuid.uuid4().hex}"
@@ -375,7 +392,7 @@ class LogArchiver:
 
     def _archive_one(
         self, source: Path, fingerprint: FileFingerprint, result: ArchiveResult
-    ) -> tuple[VerifiedCopy, Path]:
+    ) -> tuple[VerifiedCopy, Path, str]:
         source_digest = self._sha256(source)
         if self._fingerprint(source) != fingerprint:
             raise OSError("source changed while hashing")
@@ -390,22 +407,33 @@ class LogArchiver:
             result.already_archived += 1
         relative = destination.relative_to(self.config.archive_root).as_posix()
         # Device numbers can change on reattachment, so keep them in memory only.
-        return VerifiedCopy(fingerprint[1:], relative, archived_fingerprint[1:]), destination
+        return VerifiedCopy(fingerprint[1:], relative, archived_fingerprint[1:]), destination, source_digest
 
-    def _backup_too_old(self) -> str | None:
-        path = self.config.backup_success_path
-        if path is None:
-            return None
-        try:
-            stamp = datetime.fromisoformat(path.read_text(encoding="utf-8").strip())
-        except (OSError, ValueError) as error:
-            return f"no usable encrypted backup record at {path}: {error}"
-        if stamp.tzinfo is None:
-            return f"the encrypted backup record at {path} has no time zone"
-        age = self.clock() - stamp.timestamp()
-        if not 0 <= age <= self.config.max_backup_age_seconds:
-            return (f"the last encrypted backup succeeded at {stamp.isoformat()}, not within "
-                    f"{self.config.max_backup_age_seconds // 3600} hours")
+    def _committed_backup(self, days: set[str], result: ArchiveResult) -> dict[str, set[str]] | None:
+        """Map each archive path in a committed encrypted backup part of these days to its SHA-256s.
+
+        Returns None, keeping every Mac copy, when the backup cannot be read.
+        """
+        root, mount = self.config.backup_root, self.config.backup_mount
+        if root is None or mount is None:
+            reason = "no encrypted backup location is configured"
+        else:
+            try:
+                mount_path = mount.resolve(strict=True)
+                if self.config.require_mounted_destination and not mount_path.is_mount():
+                    raise OSError(f"{mount_path} is not mounted")
+                if not root.is_dir() or not root.resolve(strict=True).is_relative_to(mount_path):
+                    raise OSError(f"{root} is missing or not on {mount_path}")
+                members: dict[str, set[str]] = {}
+                for day in sorted(days):
+                    for base in committed_parts(root, day):
+                        for digest, relative in read_members(base):
+                            members.setdefault(relative, set()).add(digest)
+                return members
+            except (OSError, ValueError, BackupError) as error:
+                reason = f"cannot read the encrypted backup: {error}"
+        result.failures += 1
+        self.logger.error("Kept every Mac copy this run: %s", reason)
         return None
 
     def _flush_archive(self, destinations: list[Path]) -> None:
@@ -414,22 +442,17 @@ class LogArchiver:
         root = self.config.archive_root
         directories: set[Path] = set()
         for destination in destinations:
-            fsync_path(destination)
+            fsync_path(destination, strict=True)
             parent = destination.parent
             while parent != root and parent != parent.parent:
                 directories.add(parent)
                 parent = parent.parent
         for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
-            fsync_path(directory)
-        fsync_path(root)
-        fsync_path(self._manifest_path)
+            fsync_path(directory, strict=True)
+        fsync_path(root, strict=True)
+        fsync_path(self._manifest_path, strict=True)
 
     def _prune(self, archived: list[tuple[Path, FileFingerprint, Path]], result: ArchiveResult) -> None:
-        reason = self._backup_too_old()
-        if reason is not None:
-            result.failures += 1
-            self.logger.error("Kept %d local log(s): %s", len(archived), reason)
-            return
         try:
             self._flush_archive([destination for _, _, destination in archived])
         except OSError as error:
@@ -464,8 +487,9 @@ class LogArchiver:
             self.logger.info("Archive check found %d eligible closed log(s)", len(candidates))
             return result
         self._manifest_lines = None
-        # Pruning always requires a fresh content check before deleting a source.
-        index_path = None if self.config.prune else self.config.index_path
+        # The index only skips files that stay on the Mac. A file about to be
+        # pruned always gets a fresh content check first.
+        index_path = self.config.index_path
         previous = None
         try:
             self._manifest_state, manifest_terminated = self._inspect_manifest()
@@ -483,19 +507,37 @@ class LogArchiver:
             self.logger.error("Cannot check archive state: %s", error)
             return result
         verified = {name: copy for name, copy in (previous or {}).items() if name in source_names}
+        committed: dict[str, set[str]] | None = None
+        backed_up: set[str] = set()
+        if self.config.prune:
+            relatives = {}
+            for source in candidates:
+                try:
+                    relatives[source] = self._destination_for(source).relative_to(self.config.archive_root).as_posix()
+                except OSError:
+                    continue
+            days = {"-".join(relative.split("/")[1:4]) for relative in relatives.values()}
+            committed = self._committed_backup(days, result) if days else {}
+            if committed:
+                names = {COLLISION_SUFFIX.sub("", relative) for relative in committed}
+                backed_up = {source.name for source, relative in relatives.items() if relative in names}
         archived: list[tuple[Path, FileFingerprint, Path]] = []
         for source in candidates:
             cached = verified.pop(source.name, None)
             try:
                 fingerprint = self._fingerprint(source)
-                if cached is not None and cached.source == fingerprint[1:] and self._archive_copy_matches(cached):
+                prunable = source.name in backed_up
+                if (not prunable and cached is not None and cached.source == fingerprint[1:]
+                        and self._archive_copy_matches(cached)):
                     verified[source.name] = cached
                     result.skipped_by_index += 1
                     continue
-                copy, destination = self._archive_one(source, fingerprint, result)
-                if self.config.prune:
+                copy, destination, digest = self._archive_one(source, fingerprint, result)
+                # Two copies must remain: the verified Storage copy and the same
+                # bytes in a committed encrypted backup part.
+                if prunable and digest in committed.get(copy.relative, ()):
                     archived.append((source, fingerprint, destination))
-                if index_path is not None:
+                elif index_path is not None:
                     verified[source.name] = copy
             except OSError as error:
                 result.failures += 1
@@ -595,7 +637,8 @@ def main() -> int:
             min_age_seconds=args.min_age_seconds,
             prune=args.prune,
             index_path=runtime / "archive-index.json",
-            backup_success_path=runtime / "log-backup-last-success",
+            backup_root=Path(os.environ.get("CLIPROXY_LOG_BACKUP_ROOT", DEFAULT_BACKUP_ROOT)),
+            backup_mount=Path(os.environ.get("CLIPROXY_LOG_BACKUP_MOUNT", DEFAULT_BACKUP_MOUNT)),
         )
         result = LogArchiver(config, logger=logger).run(check_only=args.check_only)
     return 1 if result.failures else 0
