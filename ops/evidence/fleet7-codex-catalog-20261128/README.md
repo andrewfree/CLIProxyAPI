@@ -79,7 +79,7 @@ Roll back only the affected host:
 
 Config and OAuth files are not part of the rollback. To return the Mac bundle as well, disable and unload the log-archive job first, as `ops/FLEET.md` requires before any bundle rollback, then run `python3 ops/fleetctl.py ship --host m5 --commit f79e8c2327519062a2d13f27c70be1592d1428ed --apply` from a worktree at that commit. Since 2026-11-30T00:19Z the active Mac bundle is `4efbbd6e9`, which carries [PR #52](https://github.com/andrewfree/CLIProxyAPI/pull/52)'s `--prune` archive job. A bundle rollback to `f79e8c23` also returns that job to `--archive-only`, which keeps every Mac copy.
 
-After a rollback of one host, the hosts and the pins on `m5-ops` differ: `fleetctl parity` reports `P1/version`, and on the Mac the primary checkout shows the three restored files as modified. Record a skew exception as `ops/FLEET_DESIGN.md` describes. Andrew chooses how it closes: a revert-pins PR, or activating the host again.
+After a rollback of one host, the hosts and the pins on `m5-ops` differ: `fleetctl parity` reports `P1/version`, and after a Mac rollback the primary checkout shows the three restored files as modified. Record a skew exception as `ops/FLEET_DESIGN.md` describes, with the hosts swapped for a Mac rollback. Andrew chooses how it closes: activating the host again, or a revert-pins PR plus a rollback of the other host.
 
 ## Files
 
