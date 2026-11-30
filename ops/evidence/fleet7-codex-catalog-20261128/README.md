@@ -72,12 +72,14 @@ Both gates report `passed: false` only because of the named turn below. Will wen
 
 Roll back only the affected host:
 
-1. Restore `.env` from that host's private backup above. On Will, also restore the Compose file, manifest and workload contract. On the Mac, create `ops/runtime/watchdog.pause` first, then put `docker-compose.yml`, `ops/fleet-release.json` and `ops/workload-contract.json` back to their `f79e8c23` versions. The Mac backup holds the same copies. `verify_fleet_instance.py` checks the running image against `ops/fleet-release.json`, so a rollback that keeps the fleet.7 manifest fails step 4.
+1. On the Mac, first confirm no watchdog run is active and create `ops/runtime/watchdog.pause`. Then restore `.env` from that host's private backup above. On Will, also restore the Compose file, manifest and workload contract. On the Mac, also put `docker-compose.yml`, `ops/fleet-release.json` and `ops/workload-contract.json` back to their `f79e8c23` versions. The Mac backup holds the same copies. `verify_fleet_instance.py` checks the running image against `ops/fleet-release.json`, so a rollback that keeps the fleet.7 manifest fails step 4.
 2. Run the same `docker compose up` command.
-3. On the Mac, record the Compose receipt again, remove the pause file, and run P0.
+3. On the Mac, record the Compose receipt again, remove the pause file, and run P0 with `--bundle-commit` set to the active bundle commit.
 4. Run both verifiers.
 
-Config and OAuth files are not part of the rollback. To return the Mac bundle as well, disable and unload the log-archive job first, as `ops/FLEET.md` requires before any bundle rollback, then run `python3 ops/fleetctl.py ship --host m5 --commit f79e8c2327519062a2d13f27c70be1592d1428ed --apply` from a worktree at that commit.
+Config and OAuth files are not part of the rollback. To return the Mac bundle as well, disable and unload the log-archive job first, as `ops/FLEET.md` requires before any bundle rollback, then run `python3 ops/fleetctl.py ship --host m5 --commit f79e8c2327519062a2d13f27c70be1592d1428ed --apply` from a worktree at that commit. Since 2026-11-30T00:19Z the active Mac bundle is `4efbbd6e9`, which carries [PR #52](https://github.com/andrewfree/CLIProxyAPI/pull/52)'s `--prune` archive job. A bundle rollback to `f79e8c23` also returns that job to `--archive-only`, which keeps every Mac copy.
+
+After a rollback of one host, the hosts and the pins on `m5-ops` differ: `fleetctl parity` reports `P1/version`, and on the Mac the primary checkout shows the three restored files as modified. Record a skew exception as `ops/FLEET_DESIGN.md` describes. Andrew chooses how it closes: a revert-pins PR, or activating the host again.
 
 ## Files
 
