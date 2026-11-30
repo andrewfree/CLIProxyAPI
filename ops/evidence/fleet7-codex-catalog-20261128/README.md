@@ -72,7 +72,7 @@ Both gates report `passed: false` only because of the named turn below. Will wen
 
 Roll back only the affected host:
 
-1. Restore `.env` from that host's private backup above. On Will, also restore the Compose file, manifest and workload contract. On the Mac, put `docker-compose.yml` back to `f79e8c23`'s version and create `ops/runtime/watchdog.pause` first.
+1. Restore `.env` from that host's private backup above. On Will, also restore the Compose file, manifest and workload contract. On the Mac, create `ops/runtime/watchdog.pause` first, then put `docker-compose.yml`, `ops/fleet-release.json` and `ops/workload-contract.json` back to their `f79e8c23` versions. The Mac backup holds the same copies. `verify_fleet_instance.py` checks the running image against `ops/fleet-release.json`, so a rollback that keeps the fleet.7 manifest fails step 4.
 2. Run the same `docker compose up` command.
 3. On the Mac, record the Compose receipt again, remove the pause file, and run P0.
 4. Run both verifiers.
