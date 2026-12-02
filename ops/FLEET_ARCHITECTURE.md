@@ -711,6 +711,14 @@ can be slow under memory pressure. Pause requires a definite engine state at its
 and skips the stop only when Docker is `down`. See
 [Quitting Docker on the Mac](FLEET.md#quitting-docker-on-the-mac).
 
+Threads that deliberately use Docker on the Mac hold a lease. Pause refuses while any lease
+is live or unreadable, and breaking one needs `--break-lease ID` with a recorded reason.
+Without a terminal, pause also refuses while an expired lease is recorded. Pause sets the
+proxy container to `--restart=no` and resume restores the recorded policy, so an unrelated
+Docker start leaves the proxy off. With a live lease, the watchdog never stops Docker Desktop
+and starts it only when `docker desktop status` reports `stopped`. See
+[Mac Docker-use leases](FLEET.md#mac-docker-use-leases).
+
 ## 3. Problem, fix, location, evidence
 
 | Problem | Fix | Where it lives | Evidence |

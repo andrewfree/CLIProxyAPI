@@ -85,8 +85,9 @@ function parseProxyURL(value) {
   }
 }
 
-async function logDecision(subcommand, selected, reason) {
-  const line = JSON.stringify({ ts: new Date().toISOString(), pid: process.pid, subcommand, selected, reason });
+async function writeLaunchLog(entry) {
+  const line = JSON.stringify({ ts: new Date().toISOString(), pid: process.pid, ...entry });
+  const confirmedStart = entry.event === "fallback_start";
   try {
     const { appendFile, mkdir } = await import("node:fs/promises");
     const { dirname, join, sep } = await import("node:path");
@@ -98,13 +99,20 @@ async function logDecision(subcommand, selected, reason) {
     const generation = `${sep}.fleet-releases${sep}`;
     const ops = source.includes(generation) ? source.split(generation, 1)[0] : dirname(source);
     const instanceOps = ops === join(homedir(), "cliproxy-live/ops") ? join(homedir(), "cliproxy/ops") : ops;
-    const file = process.env.CLIPROXY_CODEX_FAILOVER_LOG ||
+    const decisionFile = process.env.CLIPROXY_CODEX_FAILOVER_LOG ||
       join(instanceOps, "runtime/fleet/codex-failover.jsonl");
+    const file = confirmedStart ? decisionFile.replace(/\.jsonl$/, "") + "-starts.jsonl" : decisionFile;
     await mkdir(dirname(file), { recursive: true, mode: 0o700 });
     await appendFile(file, `${line}\n`, { mode: 0o600 });
   } catch {
-    console.error("Unable to write the Codex failover decision log.");
+    console.error(confirmedStart
+      ? "Unable to log the Codex fallback start."
+      : "Unable to write the Codex failover decision log.");
   }
+}
+
+function logDecision(subcommand, selected, reason) {
+  return writeLaunchLog({ subcommand, selected, reason });
 }
 
 async function selectHost(args, { overrides, subcommand }, fallbackValue) {
@@ -150,15 +158,19 @@ async function selectHost(args, { overrides, subcommand }, fallbackValue) {
   } else if (fallbackHealthy) {
     args[setting.index] = `${setting.before}${fallback.origin}${primary.pathname}${setting.after}`;
     await logDecision(subcommand, "fallback", "fallback_healthy");
+    return "fallback";
   } else {
     await logDecision(subcommand, "primary", "both_unhealthy");
   }
 }
 
-async function runCodex(binary, args) {
+async function runCodex(binary, args, recordFallbackStart) {
   const { spawn } = await import("node:child_process");
   const { constants } = await import("node:os");
   const child = spawn(binary, args, { stdio: "inherit" });
+  if (recordFallbackStart) {
+    child.once("spawn", () => writeLaunchLog({ event: "fallback_start", child_pid: child.pid }));
+  }
   let escalation;
   const handlers = new Map();
   for (const signal of shutdownSignals) {
@@ -187,13 +199,14 @@ async function main() {
   const args = process.argv.slice(2);
   const fallback = process.env.CLIPROXY_FALLBACK_URL;
   const launch = fallback && inspectArgs(args);
+  let selected;
   if (launch && launch.overrides.length) {
-    await selectHost(args, launch, fallback);
+    selected = await selectHost(args, launch, fallback);
   } else if (process.execve) {
     // Importing the HTTP probe can make inherited stderr nonblocking before execve.
     process.execve(binary, [binary, ...args], process.env);
   }
-  await runCodex(binary, args);
+  await runCodex(binary, args, selected === "fallback" && launch.subcommand === "app-server");
 }
 
 main().catch(() => {

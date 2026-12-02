@@ -319,6 +319,9 @@ Recovery is deliberately narrow:
   are repeated immediately before `docker desktop stop --force --timeout 30`
   and `docker desktop start --detach`. Recovery polls the socket for up to two
   minutes.
+- While any Docker lease is live or unreadable, the watchdog never stops Docker
+  Desktop. It starts Desktop only when `docker desktop status` reports
+  `stopped`, and container-level recovery of `cli-proxy-api` still runs.
 - Healthy engine but dead CLIProxy port: try guarded Compose repair from the
   instance root. If the activation receipt is missing or the inputs have
   changed, try starting the existing container.
@@ -411,10 +414,34 @@ curl -fsS --max-time 3 http://127.0.0.1:8317/healthz
 docker inspect cli-proxy-api --format '{{.State.Status}} {{.State.Health.Status}}'
 ```
 
-A controlled engine-recovery drill uses the same non-reset command as the incident recovery:
+Announce a controlled engine-recovery drill in the coordination notes at
+`/Users/rever/omxlapi/out/coordination/THREADS.md`. Run the lease check and the
+stop while holding the Mac transition lock, so no thread can acquire a lease
+between them (`mac lease acquire`, `renew` and `release` wait at most 30 seconds
+for that lock, then refuse). The block stops before touching Docker if any lease
+record exists, live, expired or of unknown owner. Before rolling back to a bundle
+whose watchdog predates leases, follow the lease and restart policy steps under
+Mac rollback safety in [Mac ops bundle cutover](FLEET.md#mac-ops-bundle-cutover).
 
 ```bash
+/usr/bin/lockf -k -t 30 "$HOME/cliproxy/ops/runtime/fleet/mac-transition.lock" /bin/zsh -s <<'EOF'
+set -e
+python3 ~/cliproxy-live/ops/fleetctl.py mac lease list
+/usr/bin/python3 -I - <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path.home() / "cliproxy-live/ops"))
+import fleet_mac
+sys.exit(1 if fleet_mac.read_leases(Path.home() / "cliproxy") else 0)
+PY
 docker desktop stop --force --timeout 30
+EOF
+```
+
+After the lock is released, start the watchdog's recovery. It takes the same
+lock, so it skips its cycle while the block above holds it.
+
+```bash
 launchctl kickstart -k gui/$(id -u)/com.rever.cliproxy-watchdog
 ```
 
@@ -531,7 +558,7 @@ The durable archive is:
 /Volumes/Storage/backups/llm-logs/cliproxy/m5/live/
 ```
 
-Andrew chose Storage on November 25, 2026. It is an APFS volume on a 4 TB external USB disk, which supports the hard links the archive needs. It shares that disk's space with the T9 volume: on November 25 the container had 348 GB unallocated before the Innie copy, about 126 GB after it. Innie grew 18 to 41 GB a day, so Storage fills within about a week unless the OpenObserve log sweeper (PR #38) removes local logs that it has verified. Check `diskutil info /Volumes/Storage` (Container Free Space); `df` overstates the free space on a shared container. From November 18 to 25 the archive was on Innie (`/Volumes/Innie/backups/llm-logs/cliproxy/m5/live/`). Its copies are moved to Storage and verified with `shasum -a 256 --strict -c SHA256SUMS` before the Storage job is installed and before Innie is cleaned up. Until November 18 the archive was `/Users/rever/Volumes/TheCloud/backups/llm-logs/cliproxy/m5/live/`. That NAS share filled up (0 bytes free), so no log was archived or pruned and the Mac data volume fell to about 6 GiB free. Logs archived before that date stay on TheCloud. To switch destinations, update in one PR the two archive variables in `ops/com.rever.cliproxy-log-archive.plist` and `ops/test_launchd_plist.py`, the defaults in `ops/archive_logs.py`, and `mount=` in the repair procedure below, then follow the installation steps below. Copy the old archive with its `SHA256SUMS` before installing the new plist, and never copy `SHA256SUMS` over again once the new job runs: that would drop the lines it appended.
+Andrew chose Storage on November 25, 2026. It is an APFS volume on a 4 TB external USB disk, which supports the hard links the archive needs. It shares that disk's space with the T9 volume: on November 25 the container had 348 GB unallocated before the Innie copy, about 126 GB after it. The archive previously grew 18 to 41 GB a day on Innie. The Storage archive continues to grow as it receives logs. Pruning Mac copies frees space on the Mac, so track Storage capacity separately. Check `diskutil info /Volumes/Storage` (Container Free Space); `df` overstates the free space on a shared container. From November 18 to 25 the archive was on Innie (`/Volumes/Innie/backups/llm-logs/cliproxy/m5/live/`). Its copies are moved to Storage and verified with `shasum -a 256 --strict -c SHA256SUMS` before the Storage job is installed and before Innie is cleaned up. Until November 18 the archive was `/Users/rever/Volumes/TheCloud/backups/llm-logs/cliproxy/m5/live/`. That NAS share filled up (0 bytes free), so no log was archived or pruned and the Mac data volume fell to about 6 GiB free. Logs archived before that date stay on TheCloud. To switch destinations, update in one PR the two archive variables in `ops/com.rever.cliproxy-log-archive.plist` and `ops/test_launchd_plist.py`, the defaults in `ops/archive_logs.py`, and `mount=` in the repair procedure below, then follow the installation steps below. Copy the old archive with its `SHA256SUMS` before installing the new plist, and never copy `SHA256SUMS` over again once the new job runs: that would drop the lines it appended.
 
 Closed logs are grouped by UTC modification date under `requests/YYYY/MM/DD/`.
 Each new copy is SHA-256 verified and recorded in the append-only `SHA256SUMS`
@@ -602,7 +629,14 @@ are reported in `ops/runtime/archive.log`.
 
 ### Encrypted backup of the archive
 
-`com.rever.cliproxy-log-backup` runs `ops/backup_log_archive.py` daily at 04:30. It keeps a second, encrypted copy of the archive on Innie at `/Volumes/Innie/backups/llm-logs-encrypted/cliproxy/m5/`. Andrew chose this on November 25, 2026: a copy for recovery on Innie, encrypted, kept forever. OpenObserve on Will provides search.
+`com.rever.cliproxy-log-backup` runs `ops/backup_log_archive.py` daily at 04:30. It keeps a second, encrypted copy of the archive on Innie at `/Volumes/Innie/backups/llm-logs-encrypted/cliproxy/m5/`. Andrew chose this on November 25, 2026: a copy for recovery on Innie, encrypted, kept forever. Will's OpenObserve provides redacted search separately.
+
+The separate M5 OpenObserve sweeper still needs its first restore drill.
+With approval, put the Storage job in archive-only mode for the entire
+first batch and Will restore drill, then restore its scheduled prune mode.
+Keep the sweeper archive-only. The Storage job owns source retirement under
+the two-copy rule. Before ongoing sweeper use, verify it can complete ingest
+without relying on Mac files already eligible for Storage pruning.
 
 - **One part per finished UTC day.** The job reads `SHA256SUMS`, skips the current and previous UTC day because the archiver may still add to them, and packs each older day's files that no committed part holds yet. It tars, compresses with zstd and encrypts with age to the public recipient in the plist. Later arrivals for a day go into the next part.
 - **Checked while packing.** Each file's SHA-256 must match its manifest record, and the file must not change while it is read. Otherwise that day's part is not committed and is logged as a failure. Later days still run, and the run exits 1 at the end.

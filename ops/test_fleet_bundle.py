@@ -218,7 +218,7 @@ class FleetBundleTest(unittest.TestCase):
         ops = Path(__file__).resolve().parent
         fixture_names = ["ops/fleet/bundle.txt", bundle.BUNDLE_MARKER, bundle.LAUNCHER,
                          "ops/cliproxy-codex-token", *("ops/" + name for name in bundle.JOBS.values()),
-                         "ops/" + bundle.MONITOR + ".plist", "ops/com.rever.cliproxy-log-backup.plist"]
+                         *("ops/" + label + ".plist" for label in bundle.VERBATIM_JOBS)]
         for name in fixture_names[3:]:
             self.write(name, "fixture " + name, mode=0o755)
         # P0 reads the archive destination from the shipped plist, as a real bundle ships it.
@@ -255,6 +255,15 @@ class FleetBundleTest(unittest.TestCase):
         backup_plist.write_text("stale")
         self.assertEqual(bundle.verify_bundle(host, manifest, launchers)["issues"], ["P0/com.rever.cliproxy-log-backup"])
         backup_plist.unlink()
+        heartbeat = agents / (bundle.HEARTBEAT + ".plist")
+        shutil.copyfile(self.destination / heartbeat.name, heartbeat)
+        self.assertEqual(bundle.verify_bundle(host, manifest, launchers)["issues"], [])
+        heartbeat.write_text("stale")
+        self.assertEqual(bundle.verify_bundle(host, manifest, launchers)["issues"], ["P0/" + bundle.HEARTBEAT])
+        heartbeat.unlink()
+        heartbeat.symlink_to(agents / "missing-heartbeat.plist")
+        self.assertEqual(bundle.verify_bundle(host, manifest, launchers)["issues"], ["P0/" + bundle.HEARTBEAT])
+        heartbeat.unlink()
         archive_label = "com.rever.cliproxy-log-archive"
         archive_plist = agents / (archive_label + ".plist")
         stale = plistlib.loads(archive_plist.read_bytes())

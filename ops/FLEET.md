@@ -209,6 +209,30 @@ if launchctl print "$domain/$archive_label" >/dev/null 2>&1; then
 fi
 ```
 
+**Docker leases before a Mac rollback.** A bundle whose watchdog predates leases
+does not honor them, and a lease check is only a snapshot. Before such a rollback,
+announce a maintenance window in the coordination notes at
+`/Users/rever/omxlapi/out/coordination/THREADS.md` that forbids new Docker leases
+until a lease-aware bundle is installed again. Immediately before the rollback,
+confirm `mac lease list` shows no leases at all, including expired leases and
+leases with an unknown owner. Keep the window open until the lease-aware bundle is
+back and `mac lease list` still works; a lease acquired inside the window is not
+protected.
+
+**Restart policy before a Mac rollback.** A lease-aware pause sets `cli-proxy-api`
+to `--restart=no` and records the old policy in `mac-paused.json`. Only a
+lease-aware `mac resume` restores it; an older bundle's resume deletes the marker
+and leaves the proxy at `no`, so it stays off after every Docker Desktop restart.
+If the marker records `restart_policy`, note its value and run the lease-aware
+`mac resume` before the rollback; pause again after the rollback if the Mac should
+stay paused. If the rollback happened while paused, the older bundle's resume has
+already deleted the marker: run
+`docker update --restart=<noted value, normally always> cli-proxy-api` after that
+resume (Compose uses `always`) and confirm it with
+`docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' cli-proxy-api`. A later
+lease-aware pause records the live policy as the original, so restore `always`
+before pausing again.
+
 **First cutover rollback.** Use the private `backup` from step 2. Restore the
 T3 paths, the saved watchdog plist, and the token helper. Keep the saved
 archive job disabled and unloaded.
@@ -241,8 +265,8 @@ launchctl bootstrap "$domain" "$installed"
 Check the loaded jobs again. The saved settings take effect for new T3
 sessions. Use this checkout-path rollback for commits from before unit 2b.
 To roll back a later bundle ship, use a previously shipped bundle-aware
-commit. Set `commit` in the shell to that full SHA, complete the archive
-disable and unload above, then run
+commit. Set `commit` in the shell to that full SHA, complete the archive,
+Docker lease and restart policy steps above, then run
 `python3 ops/fleetctl.py ship --host m5 --commit "$commit" --apply`. Ship
 refuses pre-bundle commits. Keep `commit` set to the rollback SHA.
 
@@ -437,15 +461,15 @@ running stays on the host it started with until its Codex process exits.
 
 ## Quitting Docker on the Mac
 
-Run these commands on the Mac from the CLIProxy checkout. Keep the Mac on.
+Run these commands on the Mac from the shipped CLIProxy bundle. Keep the Mac on.
 T3 and its agent sessions still run there.
 
 ```sh
-python3 ops/fleetctl.py mac status
-python3 ops/fleetctl.py mac pause
+python3 ~/cliproxy-live/ops/fleetctl.py mac status
+python3 ~/cliproxy-live/ops/fleetctl.py mac pause
 # When the Mac fallback is needed again:
-python3 ops/fleetctl.py mac resume
-python3 ops/fleetctl.py mac status
+python3 ~/cliproxy-live/ops/fleetctl.py mac resume
+python3 ~/cliproxy-live/ops/fleetctl.py mac status
 ```
 
 `pause` requires all of the following unless you pass `--force`:
@@ -460,13 +484,26 @@ python3 ops/fleetctl.py mac status
 - The shipped Mac bundle supports the pause marker in both the watchdog and
   the monitor.
 
-`pause` lists every running Docker Desktop container and asks for confirmation
-unless you pass `--yes`. Quitting Docker Desktop stops all of them. On
+Any live Docker lease blocks `pause`, including with `--force`. Ask each owner
+to release their lease. To override deliberately, pass `--break-lease ID` for
+each live lease and one `--break-reason 'why'`. The command records the reason
+and container list with the broken leases and in the pause marker. An unreadable
+lease file counts as live. If the lease directory itself is unreadable, restore
+access before attempting a pause.
+
+`pause` lists every running Docker Desktop container and any expired lease
+that its owner has yet to release. `--yes` skips confirmation only when no
+expired leases remain. Without a terminal, as from an agent or a script, `pause`
+refuses while an expired lease is recorded: its owner releases it, or a person
+runs `pause` in a terminal and confirms. An already-paused Mac with Docker down
+needs no confirmation. Quitting Docker Desktop stops every container. On
 November 21 the list also included `slk`, `staging-track` and the CodeOne wiki
-backend. The command rechecks under a lock
-and writes `ops/runtime/fleet/mac-paused.json` under the Mac instance root
-before running `docker desktop stop`. If Docker is already down, it only
-records the pause.
+backend. The command rechecks under a lock and writes
+`ops/runtime/fleet/mac-paused.json` under the Mac instance root. It saves the
+`cli-proxy-api` container's restart policy and sets it to `no` before quitting
+Desktop, so an unrelated Docker start can leave the proxy off. If Docker is
+already down, the command records the pause without starting the engine or
+changing the restart policy.
 
 While paused, `claude_cliproxy` keeps working through Will. New
 `codex_cliproxy` and Kimi lean sessions start on Will and have no working
@@ -474,10 +511,38 @@ fallback if Will is down at startup. Named-account profiles work only while
 Will is up. `claude_cliproxy_mac` and `codex_cliproxy_mac` use only the Mac
 proxy, so they do not work while paused.
 
-`resume` starts Docker Desktop if needed. Once the engine is up, it removes
-the marker and waits for the Mac proxy to become healthy. `status` shows the
-marker, whether the engine is `up`, `down` or `unknown`, and both hosts' health.
-It warns if Docker is running while the marker still exists.
+`resume` lists any live leases and requires `--yes-leases` to enable Mac recovery
+during their use windows. It starts Docker Desktop if needed, restores the saved
+restart policy and starts the proxy container, then clears the marker and waits
+for the Mac proxy to become healthy. If the container is missing, the watchdog's
+Compose recovery recreates it after the marker clears. `status` shows the marker,
+whether the restart policy is recorded as disabled, Docker engine state, leases,
+and both hosts' health.
+
+### Mac Docker-use leases
+
+Run Docker work on Will by default. Before deliberately using Mac Docker for
+a workload, acquire a lease and share its ID and expiry with the owning thread.
+Acquire records the use window. Start Docker separately if needed. If Mac
+recovery is paused and `mac status` does not say `Mac proxy restart policy:
+recorded as disabled`, run `mac proxy-off` right after starting Docker. It
+disables the restart policy and stops only `cli-proxy-api`.
+
+```sh
+python3 ~/cliproxy-live/ops/fleetctl.py mac lease acquire \
+  --thread THREAD --project PROJECT --purpose 'what will run' --why-mac 'why it needs M5'
+python3 ~/cliproxy-live/ops/fleetctl.py mac lease list
+python3 ~/cliproxy-live/ops/fleetctl.py mac lease renew ID --hours 3
+python3 ~/cliproxy-live/ops/fleetctl.py mac lease release ID --thread THREAD
+```
+
+The default is three hours and the maximum is 12 hours from acquire or renewal.
+Renew before expiry, or acquire a new lease after expiry. Keep secrets, prompts,
+and paths to request logs out of lease text. When your work finishes, release the
+lease, then run `mac pause` if `mac lease list` shows no other live lease. A lease
+protects only runs that acquired one, and it guards against a fleet pause or a
+watchdog Desktop restart. Direct Docker commands, a menu Quit, and a reboot can
+still interrupt the workload.
 
 ## Health and quota monitor
 
@@ -510,8 +575,16 @@ token serving after the refusal, and re-arms after a fresh login. The monitor re
 across deferred readings. The cooldown alert re-arms an hour after the
 latest observed cooldown ends. Transitions in one tick share
 a text. The first tick at or after 09:00 Mac local time sends the day's
-summary, including quota resets and outages observed since the last summary. If the Mac was asleep,
-the next tick catches up that day's summary. Z.ai windows are named by type
+summary. It includes quota resets, outages observed since the last summary,
+and the previous Mac-local calendar day's Claude and Codex `app-server`
+starts on the Mac fallback. Each launcher records a start after selecting
+fallback and receiving Node's `spawn` event. This confirms the OS started
+the child process. Application readiness and upstream requests are separate.
+The monitor reads `failover-starts.jsonl` and `codex-failover-starts.jsonl`.
+Existing routing decisions do not contribute to the count. It skips malformed,
+incomplete, and oversized rows. A missing log contributes zero recorded starts.
+An unreadable log or one larger than 8 MiB is reported as unavailable. If the
+Mac was asleep, the next tick catches up that day's summary. Z.ai windows are named by type
 and length (`credits-5h`, `credits-1w`, `mcp-monthly`) using the unit codes in
 CodexBar's Z.ai plugin, so a weekly Z.ai window warns at 90%. Unknown codes keep
 an opaque name, and windows of unknown length or between a day and a week alert
@@ -540,43 +613,94 @@ lists the monitor, its probe helper, the chart, the plist,
 `claude_usage_resets.py`, and the `fleetctl.py` contract inputs. Install and
 bootstrap the LaunchAgent only after Andrew approves the live change. Its
 first run can text Andrew. The job uses the existing Text Me LaunchAgent's
-default recipient. The same block reinstalls or resumes the job; it boots out
-a loaded copy first. The job runs Apple's `/usr/bin/python3` (Python 3.9):
+default recipient. The job runs Apple's `/usr/bin/python3` (Python 3.9):
 under launchd, macOS Local Network privacy refuses SSH to Will from Homebrew's
 `python3` with `No route to host`, while Apple's interpreter is allowed. Keep the
 monitor's modules compatible with Python 3.9; `test_fleet_monitor.py` checks the
 syntax. Little Snitch on the Mac must also allow `ssh` started by launchd jobs.
 
-```sh
+Before replacing a loaded monitor, follow
+[Pause the monitor for maintenance](#pause-the-monitor-for-maintenance).
+For an install or reinstall, copy the shipped plist:
+
+```bash
+bash <<'BASH'
+set -euo pipefail
 bundle="$HOME/cliproxy-live/ops"
 agent="$HOME/Library/LaunchAgents/com.rever.cliproxy-fleet-monitor.plist"
-domain="gui/$(id -u)"
 plutil -lint "$bundle/com.rever.cliproxy-fleet-monitor.plist"
 curl --noproxy '*' --fail --silent --show-error --max-time 5 http://127.0.0.1:8787/health
-launchctl bootout "$domain/com.rever.cliproxy-fleet-monitor" 2>/dev/null || true
 install -m 644 "$bundle/com.rever.cliproxy-fleet-monitor.plist" "$agent"
-launchctl bootstrap "$domain" "$agent"
+BASH
+```
+
+Install or resume by bootstrapping the installed monitor plist. Wait for a new
+completed monitor snapshot before clearing the heartbeat maintenance hold.
+If the wait fails, inspect the monitor log and LaunchAgent status. The hold
+expires on its own, so the heartbeat can still catch a monitor left stopped.
+A heartbeat can retry a pending text from an earlier outage after the hold.
+
+```bash
+bash <<'BASH'
+set -euo pipefail
+domain="gui/$(id -u)"
+agents="$HOME/Library/LaunchAgents"
+health="$HOME/cliproxy/ops/runtime/fleet/health.json"
+heartbeat="$HOME/cliproxy-live/ops/fleet_heartbeat.py"
+started=$(/usr/bin/python3 -c 'import time; print(time.time_ns())')
+launchctl bootstrap "$domain" "$agents/com.rever.cliproxy-fleet-monitor.plist"
+/usr/bin/python3 - "$health" "$started" <<'PY'
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+health = Path(sys.argv[1])
+started = int(sys.argv[2])
+deadline = time.monotonic() + 180
+while time.monotonic() < deadline:
+    try:
+        with health.open(encoding="utf-8") as snapshot:
+            value = json.load(snapshot)["checked_at"]
+            written = os.fstat(snapshot.fileno()).st_mtime_ns
+        checked_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if (written >= started and checked_at.tzinfo is not None
+                and started // 10**9 <= checked_at.timestamp() <= time.time()):
+            print("Fresh monitor snapshot", checked_at.isoformat())
+            break
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        pass
+    time.sleep(2)
+else:
+    sys.exit("Monitor did not publish a new snapshot. The heartbeat hold will expire on its own.")
+PY
 launchctl print "$domain/com.rever.cliproxy-fleet-monitor"
+if [ -f "$heartbeat" ] || launchctl print "$domain/com.rever.cliproxy-fleet-heartbeat" >/dev/null 2>&1; then
+  /usr/bin/python3 -I -B "$heartbeat" maintenance --minutes 0
+fi
+BASH
 ```
 
 After the first run, read the three output files below. Confirm that both
 hosts have a result when run by launchd, and that the per-provider account
 rows and Text Me status match what is available. To collect manually with
-notifications disabled, pause the LaunchAgent first and run:
+notifications disabled, [pause for maintenance](#pause-the-monitor-for-maintenance)
+first and run:
 
 ```sh
 CLIPROXY_ROOT="$HOME/cliproxy" /usr/bin/python3 -B "$HOME/cliproxy-live/ops/fleet_monitor.py" --no-notify
 ```
 
-Pause with `launchctl bootout "gui/$(id -u)/com.rever.cliproxy-fleet-monitor"`.
-Resume by bootstrapping the installed plist again. For a current Claude
-reading, run `python3 ops/claude_usage_resets.py status` from the checkout;
-`ops/runtime/fleet/quota-history-YYYY-MM.jsonl` is history. The monitor tracks its own read deadlines in `monitor-state.json`. A 429
+For a current Claude reading, run `python3 ops/claude_usage_resets.py status`
+from the checkout. `ops/runtime/fleet/quota-history-YYYY-MM.jsonl` is history.
+The monitor tracks its own read deadlines in `monitor-state.json`. A 429
 defers that account for at least 20 minutes, and a Will SSH failure leaves
 Mac polling available. The reset tool reads usage independently of the
-monitor. Pause the monitor before using `watch`, and allow at least 300 seconds
-between usage reads of the same account. Keep `monitor-state.json` with the
-history to preserve account labels, polling deadlines and alert state.
+monitor. Allow at least 300 seconds between usage reads of the same account.
+Keep `monitor-state.json` with the history to preserve account labels, polling
+deadlines and alert state.
 
 For a different notifier, add `CLIPROXY_FLEET_NOTIFY_COMMAND` to
 `EnvironmentVariables` in the tracked `ops/com.rever.cliproxy-fleet-monitor.plist`
@@ -591,6 +715,252 @@ response are recorded as unconfirmed and consumed to avoid duplicate texts.
 A nonzero exit from a custom notifier is also unconfirmed. Delivery status
 is in `health.json`, and failures are logged to
 `~/Library/Logs/cliproxy-fleet-monitor.log`.
+
+### Pause the monitor for maintenance
+
+For approved maintenance, including a Claude usage watch, set a heartbeat hold
+before unloading the monitor. Leave the heartbeat loaded. Choose the hold
+duration for the approved maintenance window, from 1 to 240 minutes. If the
+watch dies or the hold expires before the monitor returns, the heartbeat can
+alert on a stale monitor. When maintenance ends, follow
+[Install or resume on the Mac](#install-or-resume-on-the-mac) with the
+installed monitor plist.
+
+```bash
+bash <<'BASH'
+set -euo pipefail
+domain="gui/$(id -u)"
+hold_minutes=120
+heartbeat="$HOME/cliproxy-live/ops/fleet_heartbeat.py"
+if [ -f "$heartbeat" ] || launchctl print "$domain/com.rever.cliproxy-fleet-heartbeat" >/dev/null 2>&1; then
+  /usr/bin/python3 -I -B "$heartbeat" maintenance --minutes "$hold_minutes"
+fi
+job="$domain/com.rever.cliproxy-fleet-monitor"
+if launchctl print "$job" >/dev/null 2>&1; then
+  launchctl bootout "$job"
+else
+  status=$?
+  if [ "$status" -ne 113 ]; then
+    printf 'LaunchAgent lookup failed for %s with exit %s\n' "$job" "$status" >&2
+    exit "$status"
+  fi
+  printf '%s was already unloaded\n' "$job"
+fi
+BASH
+```
+
+The monitor unload applies to the current GUI session. After a reboot or
+login, check both jobs before continuing maintenance.
+
+### Install the independent heartbeat watcher
+
+A separate M5 LaunchAgent checks the timestamp in the monitor's
+`health.json` every five minutes. Staleness requires 20 minutes of age and
+20 minutes since the Mac last woke or booted. The relay sends the timestamp
+to Mint over the existing tailnet SSH connection to record what Mint saw.
+Mint serves this check on demand. The M5 owns alerting, so a Mint timer
+would repeat the freshness calculation without adding a delivery path.
+
+When Mint cannot confirm a snapshot, the M5 judges its age locally using
+the same 20-minute threshold. A stale snapshot triggers a text with its age
+and the Mint failure. A missing or invalid snapshot uses the last readable
+timestamp, or the first check time if none exists. The M5 must also have
+been awake for more than 20 minutes. The relay holds alerts while it cannot
+read the current wake time.
+
+The snapshot timestamp identifies an alert episode. The relay persists each
+attempt before sending and stops after an acknowledgment or two attempts
+that could have sent a text. A failed connection or a confirmed pre-send
+refusal leaves the send budget available. A pending text can still retry
+after a fresh snapshot because it describes the earlier detection. If a new
+outage supersedes a pending text, the relay reports that via Notification
+Center. A malformed receipt exhausts a stale snapshot's budget and is cleared
+for a fresh snapshot. Both sends use the same text and idempotency key.
+Text Me currently ignores that key, so a lost acknowledgment can still
+produce one duplicate. Sending requires an awake M5 and a reachable Text
+Me service.
+
+The M5 relay logs failed checks and delivery attempts to
+`~/Library/Logs/cliproxy-fleet-heartbeat.log`. It also asks macOS Notification
+Center to report a sustained Mint failure or a failed Text Me attempt.
+Its observations and current delivery receipt are in
+`ops/runtime/fleet/heartbeat-watch.json` and
+`ops/runtime/fleet/heartbeat-alert.json` under the instance root.
+
+After live approval, run this block from the source checkout on the M5
+at the merged commit. The preflight checks the committed plist and Text Me
+before shipping. It verifies the Mint helper and shipped plist before
+replacing a loaded LaunchAgent. Immediately before bootstrap it requires a
+loaded monitor and a snapshot at most ten minutes old. Clear any maintenance
+hold after confirming a fresh snapshot, or wait for it to expire before install.
+
+```bash
+bash <<'BASH'
+set -euo pipefail
+commit=$(git rev-parse HEAD)
+mint=olerever@mint
+ssh_opts=(-o BatchMode=yes -o ConnectTimeout=5 -o HostKeyAlias=mint.local -o StrictHostKeyChecking=yes)
+label=com.rever.cliproxy-fleet-heartbeat
+agent="$HOME/Library/LaunchAgents/$label.plist"
+domain="gui/$(id -u)"
+job="$domain/$label"
+bundle="$HOME/cliproxy-live/ops"
+runtime="$HOME/cliproxy/ops/runtime/fleet"
+stage=$(mktemp -d)
+qualification_pending=0
+
+cleanup() {
+  status=$?
+  if [ "$qualification_pending" -eq 1 ]; then
+    printf 'Heartbeat qualification failed. Disabling and unloading the relay.\n' >&2
+    launchctl disable "$job" || printf 'Could not disable %s\n' "$job" >&2
+    if launchctl print "$job" >/dev/null 2>&1; then
+      launchctl bootout "$job" || printf 'Could not unload %s\n' "$job" >&2
+    else
+      lookup_status=$?
+      if [ "$lookup_status" -ne 113 ]; then
+        printf 'Could not verify that %s is unloaded (exit %s)\n' "$job" "$lookup_status" >&2
+      fi
+    fi
+  fi
+  rm -rf "$stage" || printf 'Could not remove staging directory %s\n' "$stage" >&2
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+git show "${commit}:ops/$label.plist" > "$stage/$label.plist"
+plutil -lint "$stage/$label.plist"
+curl --noproxy '*' --fail --silent --show-error --max-time 5 \
+  --output /dev/null http://127.0.0.1:8787/health
+python3 ops/fleetctl.py ship --host m5 --commit "$commit" --dry-run
+
+git show "${commit}:ops/fleet_heartbeat.py" > "$stage/fleet_heartbeat.py"
+helper_digest=$(shasum -a 256 < "$stage/fleet_heartbeat.py")
+helper_digest=${helper_digest%% *}
+ssh "${ssh_opts[@]}" "$mint" "set -- $helper_digest;" '
+set -eu
+umask 077
+target="$HOME/.local/lib/cliproxy-fleet-heartbeat"
+install -d -m 700 "$target"
+staged=$(mktemp "$target/fleet_heartbeat.py.XXXXXXXX")
+trap '\''rm -f "$staged"'\'' EXIT
+cat > "$staged"
+printf "%s  %s\n" "$1" "$staged" | sha256sum -c -
+mv -f "$staged" "$target/fleet_heartbeat.py"
+' < "$stage/fleet_heartbeat.py"
+mint_watch='/usr/bin/python3 -I -B ~/.local/lib/cliproxy-fleet-heartbeat/fleet_heartbeat.py watch'
+ssh -n "${ssh_opts[@]}" "$mint" "$mint_watch" >/dev/null
+
+python3 ops/fleetctl.py ship --host m5 --commit "$commit" --apply
+plutil -lint "$bundle/$label.plist"
+if launchctl print "$job" >/dev/null 2>&1; then
+  launchctl bootout "$job"
+else
+  status=$?
+  if [ "$status" -ne 113 ]; then
+    printf 'LaunchAgent lookup failed with exit %s\n' "$status" >&2
+    exit "$status"
+  fi
+fi
+install -m 644 "$bundle/$label.plist" "$agent"
+before_sync=$(ssh -n "${ssh_opts[@]}" "$mint" "$mint_watch" | /usr/bin/python3 -c 'import json, sys; print(json.load(sys.stdin)["synced_at"] or 0)')
+# Mint records seconds. Give the first relay run its own sync timestamp.
+sleep 1
+qualification_pending=1
+launchctl enable "$job"
+started=$(date +%s)
+launchctl print "$domain/com.rever.cliproxy-fleet-monitor" >/dev/null
+before_snapshot=$(/usr/bin/python3 -I -B - "$bundle/fleet_heartbeat.py" "$runtime" <<'PY'
+from pathlib import Path
+import runpy
+import sys
+import time
+
+snapshot_epoch = runpy.run_path(sys.argv[1])["snapshot_epoch"]
+snapshot = snapshot_epoch(Path(sys.argv[2]))
+if snapshot is None or not 0 <= int(time.time()) - snapshot <= 600:
+    sys.exit("Monitor snapshot missing, invalid, or older than ten minutes.")
+print(snapshot)
+PY
+)
+launchctl bootstrap "$domain" "$agent"
+
+exit_code=
+for attempt in {1..30}; do
+  job_status=$(launchctl print "$job")
+  if awk '$1 == "runs" && $3 == 1 {ran = 1}
+          $1 == "state" && !state++ {stopped = ($3 == "not" && $4 == "running")}
+          END {exit !(ran && stopped)}' <<< "$job_status"; then
+    exit_code=$(awk '$1 == "last" && $2 == "exit" && $3 == "code" {print $5}' <<< "$job_status")
+    break
+  fi
+  sleep 2
+done
+if [ "$exit_code" != 0 ]; then
+  printf 'Expected first relay run to exit 0. Observed %s.\n' "${exit_code:-no completed run}" >&2
+  exit 1
+fi
+
+ssh -n "${ssh_opts[@]}" "$mint" "$mint_watch" | /usr/bin/python3 -c '
+import json
+import sys
+import time
+
+record = json.load(sys.stdin)
+started, before_sync, before_snapshot = map(int, sys.argv[1:])
+now = int(time.time())
+synced_at = record["synced_at"]
+snapshot = record["checked_at"]
+if (record["status"] != "fresh" or type(synced_at) is not int
+        or synced_at <= before_sync or not started - 60 <= synced_at <= now + 60
+        or type(snapshot) is not int or snapshot < before_snapshot
+        or not 0 <= now - snapshot <= 1200):
+    sys.exit("Mint has no fresh snapshot from the first relay run.")
+print("First relay exit 0. Mint sync and snapshot verified.", synced_at, snapshot)
+' "$started" "$before_sync" "$before_snapshot"
+qualification_pending=0
+BASH
+```
+
+The verification allows up to 60 seconds of clock skew and requires a new
+Mint sync after the previous relay was unloaded. If qualification fails, the
+block disables and unloads the new relay. Keep the M5 and Mint receipts
+private for diagnosis. Resolve any cleanup error before re-enabling the job.
+
+For a separately approved one-text drill, start with no maintenance hold,
+unload only the monitor, and leave the heartbeat loaded. Verify the received
+text and acknowledged receipt. When the drill ends, use
+[Install or resume on the Mac](#install-or-resume-on-the-mac) to restore the
+monitor and verify a new snapshot.
+
+If Mint's `watch` fails, first confirm the file
+`~/.local/state/cliproxy-fleet-heartbeat/heartbeat.json` on Mint is malformed.
+With separate approval, pause the relay and atomically rename that file to
+an unused dated name in the same private directory. Keep the damaged file
+as a receipt and preserve both M5 receipts. Confirm the monitor snapshot is
+fresh before resuming the relay. Its next sync reconstructs Mint's mirror.
+
+To roll back before shipping an older bundle, disable the relay
+persistently and unload it if loaded. Remove the installed plist so P0
+can verify the older manifest, and keep the private receipt for diagnosis.
+
+```bash
+bash <<'BASH'
+set -euo pipefail
+label=com.rever.cliproxy-fleet-heartbeat
+job="gui/$(id -u)/$label"
+launchctl disable "$job"
+if launchctl print "$job" >/dev/null 2>&1; then
+  launchctl bootout "$job"
+else
+  status=$?
+  [ "$status" -eq 113 ] || exit "$status"
+fi
+rm -f "$HOME/Library/LaunchAgents/$label.plist"
+BASH
+```
 
 ### Read the reports or chart the history
 
