@@ -33,9 +33,9 @@
     "arm64": "sha256:60a869754fc54f446100aac71df87a5201c37781adb2a7a9614f9833cde20bf8"
   },
   "config_fingerprint": {
-    "shared": "9213320ea278e1af86a1b512145ea9395b4e7676b9202539ed720a431b391937",
+    "shared": "b77f10471132b6ae657a31d6109c6e919d4849fcc18abfcd702d671213bec15a",
     "observed": {
-      "m5": "fcd1d0b4c1c2882cb4615a9593850693e90ff8fba4be8ff3e851c5a88a90c480"
+      "m5": "eb0e0c4f46707a4563fc8736ff517e8f3439253f948d6bb185d02cfde29f5295"
     }
   },
   "runtime_policy": {
