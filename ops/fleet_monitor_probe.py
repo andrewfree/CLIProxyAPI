@@ -40,6 +40,10 @@ HTTP_TIMEOUT = 20  # Kimi's usage endpoint answered in about 10.5 s on 2026-11-1
 # Quota reads end this many seconds after a host collection starts, so a slow
 # provider or a longer account list cannot run past Will's remote deadline.
 POLL_DEADLINE = 55
+# Refresh failures that mean the login is gone. The proxy keeps an unexpired
+# access token serving, so the first failure warns hours before routing stops.
+RENEWAL_REFUSED_CODES = frozenset(("refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated",
+                                   "token_revoked", "invalid_client", "invalid_grant"))
 
 
 def obj(value):
@@ -402,6 +406,20 @@ def local_cooldowns(item, now):
             for (scope, reason), retry in sorted(result.items())]
 
 
+def sign_in_need(item):
+    """Return why an enabled credential needs a new login, or None.
+
+    Only credentials the quota inventory tracks reach this check: OAuth logins
+    for Claude, Codex, Kimi and Z.ai.
+    """
+    if item.get("disabled") is True or item.get("status") == "disabled":
+        return None
+    code = obj(item.get("refresh_error")).get("code")
+    if item.get("requires_sign_in") is True:
+        return code if isinstance(code, str) and code else "sign-in-required"
+    return code if isinstance(code, str) and code in RENEWAL_REFUSED_CODES else None
+
+
 def collect_account(api, account, now, visited, not_before, egress, deadline=None):
     tag = account["account_id"]
     item = account["item"]
@@ -412,7 +430,9 @@ def collect_account(api, account, now, visited, not_before, egress, deadline=Non
     label = "account-" + tag[:8] if late else route_label(api, account)
     result = {"provider": provider, "account_id": tag, "label": label,
               "cooldowns": local_cooldowns(item, now), "windows": [], "grants": None,
-              "attempted_at": None}
+              "attempted_at": None, "sign_in": sign_in_need(item),
+              "access_expires_at": item.get("access_token_expires_at"),
+              "unavailable": item.get("unavailable") is True}
     if item.get("disabled") is True or item.get("status") == "disabled":
         result["status"] = "disabled"
     elif item.get("requires_sign_in") is True:
