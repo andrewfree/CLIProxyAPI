@@ -2589,21 +2589,31 @@ func sanitizeRenewalMessage(raw string) string {
 	return redactRenewalPatterns(out)
 }
 
-func isTerminalRefreshGrantMessage(message string) bool {
+// terminalRefreshGrantPhrases maps lowercase refresh-failure wording to its
+// canonical code. Anthropic reports an expired grant only in prose:
+// {"error": "invalid_grant", "error_description": "Refresh token expired"}.
+var terminalRefreshGrantPhrases = []struct{ phrase, code string }{
+	{"refresh_outcome_unknown", "refresh_outcome_unknown"},
+	{"refresh_token_reused", "refresh_token_reused"},
+	{"refresh_token_expired", "refresh_token_expired"},
+	{"refresh token expired", "refresh_token_expired"},
+	{"refresh_token_invalidated", "refresh_token_invalidated"},
+	{"token_revoked", "token_revoked"},
+	{"invalid_client", "invalid_client"},
+}
+
+func terminalRefreshGrantCode(message string) string {
 	lower := strings.ToLower(message)
-	for _, token := range []string{
-		"refresh_outcome_unknown",
-		"refresh_token_reused",
-		"refresh_token_expired",
-		"refresh_token_invalidated",
-		"token_revoked",
-		"invalid_client",
-	} {
-		if strings.Contains(lower, token) {
-			return true
+	for _, entry := range terminalRefreshGrantPhrases {
+		if strings.Contains(lower, entry.phrase) {
+			return entry.code
 		}
 	}
-	return false
+	return ""
+}
+
+func isTerminalRefreshGrantMessage(message string) bool {
+	return terminalRefreshGrantCode(message) != ""
 }
 
 func isTerminalRefreshError(auth *Auth, err error) bool {
@@ -2632,20 +2642,10 @@ func isTerminalRefreshError(auth *Auth, err error) bool {
 }
 
 func terminalRefreshErrorCode(message string, statusCode int) string {
-	lower := strings.ToLower(message)
-	for _, code := range []string{
-		"refresh_outcome_unknown",
-		"refresh_token_reused",
-		"refresh_token_expired",
-		"refresh_token_invalidated",
-		"token_revoked",
-		"invalid_client",
-	} {
-		if strings.Contains(lower, code) {
-			return code
-		}
+	if code := terminalRefreshGrantCode(message); code != "" {
+		return code
 	}
-	if isInvalidGrantErrorMessage(lower) {
+	if isInvalidGrantErrorMessage(message) {
 		return "invalid_grant"
 	}
 	if statusCode == http.StatusUnauthorized {
