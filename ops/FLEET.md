@@ -351,6 +351,9 @@ Since November 11, M5's proxy also serves three NVIDIA-hosted models as an OpenA
 
 The November 14 direct Z.ai Coding Plan activation added GLM 5.3 routes on both hosts. See [the GLM routing guide](GLM_ROUTING.md) for verified aliases, client-key layout compatibility, and the extra-reload workaround required on Will. Since November 18 the client ID `glm-5.2` maps to upstream `glm-5.3` on both hosts.
 
+On December 1, both hosts added `glm-5.4` and completed a request through
+the same Coding Plan provider. See [activation and verification](GLM_ROUTING.md#december-1-2026-activation).
+
 M1 is a client, not a third proxy host. On November 2, its T3 instance gained an enabled `codex_cliproxy` profile named `Codex - CLIProxy Will primary`, using `http://100.98.74.67:8317/v1`. The profile uses the Responses API and a local token helper. The client key has mode `0600`, and the helper has mode `0700`. Setup preserved all existing profiles and unrelated settings, and revoked its temporary T3 setup session. This profile is available for selection in new sessions. Existing threads keep their selected providers.
 
 Authenticated model-catalog and synthetic generation checks passed from M1 through Will, and from M5 through both Will and its local fallback. The [client validation receipt](evidence/cache-affinity-20261102/client-validation.json) records these checks and the native T3 smoke results. Both proxy instances then ran the verified quota-aware policy with affinity disabled; session affinity has been on for both since November 18, 2026. M1 could not be reached over SSH for a fresh client check during the November 6 rollout; the November 2 M1 receipt remains historical. M5's proxy remains loopback-only, so M1 cannot use it directly as a fallback. The M1 profile does not add a Claude account route or another proxy server.
