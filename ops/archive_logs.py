@@ -1,33 +1,53 @@
 #!/usr/bin/env python3
-"""Archive closed CLIProxy logs to TheCloud before pruning local copies."""
+"""Archive closed CLIProxy logs and optionally prune verified local copies."""
 
 from __future__ import annotations
 
 import argparse
 import fcntl
 import hashlib
+import json
 import logging
 import logging.handlers
 import os
+import re
 import shutil
 import sys
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from stat import S_ISREG
+from typing import BinaryIO, Callable, NamedTuple
 
 if __package__:
+    from .backup_log_archive import (DEFAULT_BACKUP_MOUNT, DEFAULT_BACKUP_ROOT, BackupError,
+                                     committed_parts, fsync_path, read_members)
     from .instance_root import instance_root, MissingInstanceRoot
 else:
+    from backup_log_archive import (DEFAULT_BACKUP_MOUNT, DEFAULT_BACKUP_ROOT, BackupError,
+                                    committed_parts, fsync_path, read_members)
     from instance_root import instance_root, MissingInstanceRoot
 
 
-DEFAULT_ARCHIVE_ROOT = Path(
-    "/Users/rever/Volumes/TheCloud/backups/llm-logs/cliproxy/m5/live"
-)
-DEFAULT_MOUNT_POINT = Path("/Users/rever/Volumes/TheCloud")
+# Keep these equal to ops/com.rever.cliproxy-log-archive.plist, so a manual run
+# (for example --check-only from ops/README.md) inspects the live destination.
+DEFAULT_ARCHIVE_ROOT = Path("/Volumes/Storage/backups/llm-logs/cliproxy/m5/live")
+DEFAULT_MOUNT_POINT = Path("/Volumes/Storage")
+# A collision copy is stored as "<name>.sha256-<digest>" beside the first one.
+COLLISION_SUFFIX = re.compile(r"\.sha256-[0-9a-f]{64}$")
+
+FileFingerprint = tuple[int, int, int, int, int]
+CachedFileFingerprint = tuple[int, int, int, int]
+ManifestFingerprint = tuple[int, int]
+
+
+class VerifiedCopy(NamedTuple):
+    source: CachedFileFingerprint
+    relative: str
+    destination: CachedFileFingerprint
 
 
 @dataclass(frozen=True)
@@ -36,8 +56,13 @@ class ArchiveConfig:
     archive_root: Path
     mount_point: Path
     min_age_seconds: int = 3_600
-    prune: bool = True
+    prune: bool = False
     require_mounted_destination: bool = True
+    index_path: Path | None = None
+    # The encrypted backup (ops/backup_log_archive.py). A prune run removes a Mac
+    # copy only when that exact file is in one of its committed parts.
+    backup_root: Path | None = None
+    backup_mount: Path | None = None
 
 
 @dataclass
@@ -47,6 +72,7 @@ class ArchiveResult:
     pruned: int = 0
     skipped: int = 0
     failures: int = 0
+    skipped_by_index: int = 0
 
 
 class LogArchiver:
@@ -60,11 +86,15 @@ class LogArchiver:
         self.config = config
         self.logger = logger
         self.clock = clock
+        self._manifest_lines: set[bytes] | None = None
+        self._manifest_state: ManifestFingerprint | None = None
 
     @staticmethod
-    def _fingerprint(path: Path) -> tuple[int, int, int, int]:
-        stat = path.stat(follow_symlinks=False)
-        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+    def _fingerprint(path: Path) -> FileFingerprint:
+        stat = path.lstat()
+        if not S_ISREG(stat.st_mode):
+            raise OSError(f"not a regular file: {path}")
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
     @staticmethod
     def _sha256(path: Path, *, limit: int | None = None) -> str:
@@ -96,6 +126,16 @@ class LogArchiver:
         if self.config.require_mounted_destination and not mount.is_mount():
             self.logger.error("Archive mount is not mounted: %s", mount)
             return False
+        if self.config.prune:
+            # A different volume mounted at the same path has no archive yet.
+            # Never create one there and then delete Mac copies against it.
+            if not archive.is_dir() or not (archive / "SHA256SUMS").is_file():
+                self.logger.error(
+                    "Prune needs the existing archive root and SHA256SUMS at %s; nothing was archived or pruned",
+                    archive,
+                )
+                return False
+            return True
         try:
             archive.mkdir(parents=True, exist_ok=True)
         except OSError as error:
@@ -103,95 +143,260 @@ class LogArchiver:
             return False
         return True
 
-    def _candidates(self, now: float) -> list[Path]:
+    def _candidates(self, now: float) -> tuple[set[str], list[Path]]:
+        entries = sorted(self.config.source_dir.iterdir(), key=lambda path: path.name)
         candidates: list[Path] = []
-        try:
-            entries = sorted(self.config.source_dir.iterdir(), key=lambda path: path.name)
-        except OSError as error:
-            self.logger.error("Cannot scan log source: %s", error)
-            return candidates
         for path in entries:
             if path.name == "main.log" or "\n" in path.name:
                 continue
             if not (path.name.endswith(".log") or path.name.endswith(".log.gz")):
                 continue
             try:
-                stat = path.stat(follow_symlinks=False)
+                stat = path.lstat()
             except OSError as error:
                 self.logger.warning("Cannot stat %s: %s", path.name, error)
                 continue
-            if path.is_symlink() or not path.is_file():
+            if not S_ISREG(stat.st_mode):
                 continue
             if now - stat.st_mtime < self.config.min_age_seconds:
                 continue
             candidates.append(path)
-        return candidates
+        return {path.name for path in entries}, candidates
 
     def _destination_for(self, source: Path) -> Path:
-        stat = source.stat(follow_symlinks=False)
+        stat = source.lstat()
         day = datetime.fromtimestamp(stat.st_mtime, timezone.utc).strftime("%Y/%m/%d")
         return self.config.archive_root / "requests" / day / source.name
 
-    def _ensure_manifest(self, digest: str, destination: Path) -> None:
-        relative = destination.relative_to(self.config.archive_root).as_posix()
-        line = f"{digest}  {relative}\n"
-        manifest = self.config.archive_root / "SHA256SUMS"
+    def _make_archive_directory(self, directory: Path) -> None:
+        # Create one level at a time and refuse symlinks, so a planted link
+        # cannot make the archive create folders or copies outside its root.
+        current = self.config.archive_root
+        for part in directory.relative_to(self.config.archive_root).parts:
+            current = current / part
+            if current.is_symlink():
+                raise OSError(f"archive folder is a symlink: {current}")
+            try:
+                current.mkdir()
+            except FileExistsError:
+                if not current.is_dir():
+                    raise OSError(f"archive path is not a folder: {current}") from None
+        if not directory.resolve(strict=True).is_relative_to(self.config.archive_root.resolve(strict=True)):
+            raise OSError(f"archive folder resolves outside the archive root: {directory}")
+
+    @staticmethod
+    def _valid_fingerprint(value: object, length: int) -> bool:
+        return isinstance(value, list) and len(value) == length and all(type(part) is int for part in value)
+
+    def _read_index(self, path: Path, archive: str) -> dict[str, VerifiedCopy] | None:
         try:
-            existing = manifest.read_text(encoding="utf-8") if manifest.exists() else ""
-            if line in existing.splitlines(keepends=True):
-                return
-            descriptor = os.open(
-                manifest,
-                os.O_WRONLY | os.O_CREAT | os.O_APPEND,
-                0o600,
-            )
-            with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
-                handle.write(line)
+            index = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(index, dict) or not self._valid_fingerprint(index.get("manifest"), 2):
+                raise ValueError("invalid index header")
+            if index.get("archive") != archive or not self._manifest_covers(
+                self._manifest_state, tuple(index["manifest"])
+            ):
+                self.logger.warning("Rebuilding archive index %s: archive or manifest changed", path)
+                return None
+            files = index.get("files")
+            if not isinstance(files, dict):
+                raise ValueError("invalid index entries")
+            verified = {}
+            for name, record in files.items():
+                if not isinstance(record, list) or len(record) != 3:
+                    raise ValueError("invalid index entry")
+                source, relative, destination = record
+                if (not self._valid_fingerprint(source, 4) or not self._valid_fingerprint(destination, 4)
+                        or not isinstance(relative, str) or not relative.startswith("requests/")
+                        or ".." in relative.split("/") or "\0" in relative):
+                    raise ValueError("invalid index entry")
+                verified[name] = VerifiedCopy(tuple(source), relative, tuple(destination))
+            return verified
+        except (OSError, ValueError, RecursionError) as error:
+            self.logger.warning("Rebuilding archive index %s: %s", path, error)
+            return None
+
+    @staticmethod
+    def _write_index(
+        path: Path, archive: str, manifest: ManifestFingerprint,
+        files: dict[str, VerifiedCopy],
+    ) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        staged = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", prefix=f".{path.name}.",
+                dir=path.parent, delete=False,
+            ) as handle:
+                staged = Path(handle.name)
+                os.fchmod(handle.fileno(), 0o600)
+                json.dump({"archive": archive, "manifest": manifest, "files": files}, handle)
+                handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
+            staged.replace(path)
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+
+    def _archive_copy_matches(self, copy: VerifiedCopy) -> bool:
+        try:
+            return self._fingerprint(self.config.archive_root / copy.relative)[1:] == copy.destination
+        except OSError:
+            return False
+
+    @property
+    def _manifest_path(self) -> Path:
+        return self.config.archive_root / "SHA256SUMS"
+
+    @staticmethod
+    def _manifest_fingerprint(stat: os.stat_result) -> ManifestFingerprint:
+        if not S_ISREG(stat.st_mode):
+            raise OSError("archive manifest is not a regular file")
+        if stat.st_nlink != 1:
+            raise OSError("archive manifest must have exactly one link")
+        return stat.st_ino, stat.st_size
+
+    def _stat_manifest(self) -> ManifestFingerprint | None:
+        try:
+            return self._manifest_fingerprint(self._manifest_path.lstat())
+        except FileNotFoundError:
+            return None
+
+    @staticmethod
+    def _manifest_covers(current: ManifestFingerprint | None, recorded: ManifestFingerprint) -> bool:
+        return current is not None and current[0] == recorded[0] and current[1] >= recorded[1]
+
+    @staticmethod
+    def _manifest_tail_complete(handle: BinaryIO, size: int) -> bool:
+        if not size:
+            return True
+        handle.seek(-1, os.SEEK_END)
+        return handle.read(1) == b"\n"
+
+    def _inspect_manifest(self) -> tuple[ManifestFingerprint | None, bool]:
+        try:
+            descriptor = os.open(self._manifest_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None, True
+        with os.fdopen(descriptor, "rb", buffering=0) as handle:
+            state = self._manifest_fingerprint(os.fstat(handle.fileno()))
+            return state, self._manifest_tail_complete(handle, state[1])
+
+    def _open_manifest_for_append(self) -> BinaryIO:
+        descriptor = os.open(
+            self._manifest_path,
+            os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+        )
+        return os.fdopen(descriptor, "r+b")
+
+    @staticmethod
+    def _load_manifest(handle: BinaryIO) -> tuple[set[bytes], bytes]:
+        handle.seek(0)
+        records = handle.read().split(b"\n")
+        return set(records), records[-1]
+
+    def _append_manifest(self, handle: BinaryIO, data: bytes) -> ManifestFingerprint:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+        return self._manifest_fingerprint(os.fstat(handle.fileno()))
+
+    def _manifest_tail_matches_archive(self, tail: bytes) -> bool:
+        record = re.fullmatch(rb"([0-9a-fA-F]{64})  (requests/[^\x00\r\n]+)", tail)
+        if record is None or any(part in (b"", b".", b"..") for part in record[2].split(b"/")):
+            return False
+        try:
+            archive = self.config.archive_root.resolve(strict=True)
+            destination = archive / os.fsdecode(record[2])
+            if destination.resolve(strict=True) != destination:
+                return False
+            fingerprint = self._fingerprint(destination)
+            digest = self._sha256(destination)
+            return digest == record[1].decode("ascii").lower() and self._fingerprint(destination) == fingerprint
+        except (OSError, RuntimeError):
+            return False
+
+    def _prepare_manifest(self, handle: BinaryIO) -> set[bytes]:
+        state = self._manifest_fingerprint(os.fstat(handle.fileno()))
+        if self._manifest_state is not None and not self._manifest_covers(state, self._manifest_state):
+            raise OSError("archive manifest changed during run")
+        if self._manifest_lines is not None and state == self._manifest_state:
+            return self._manifest_lines
+
+        lines, tail = self._load_manifest(handle)
+        if tail:
+            if not self._manifest_tail_matches_archive(tail):
+                raise OSError("SHA256SUMS has a malformed unterminated final record; repair it before archiving")
+            state = self._append_manifest(handle, b"\n")
+        self._manifest_state = state
+        self._manifest_lines = lines
+        return lines
+
+    def _ensure_manifest(self, digest: str, destination: Path) -> None:
+        relative = destination.relative_to(self.config.archive_root).as_posix()
+        line = f"{digest}  {relative}".encode("utf-8")
+        try:
+            with self._open_manifest_for_append() as handle:
+                lines = self._prepare_manifest(handle)
+                if line not in lines:
+                    self._manifest_state = self._append_manifest(handle, line + b"\n")
+                    lines.add(line)
         except OSError as error:
             raise OSError(f"cannot update archive manifest: {error}") from error
 
     def _verified_destination(
-        self, source: Path, source_digest: str, fingerprint: tuple[int, int, int, int]
-    ) -> tuple[Path, bool]:
-        destination = self._destination_for(source)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        if destination.exists():
-            if self._sha256(destination) == source_digest:
-                return destination, False
-            destination = destination.with_name(
-                f"{destination.name}.sha256-{source_digest}"
-            )
-            if destination.exists():
-                if self._sha256(destination) == source_digest:
-                    return destination, False
-                raise OSError("hash-addressed archive collision")
-
-        temporary = destination.with_name(
-            f".{destination.name}.partial-{os.getpid()}-{uuid.uuid4().hex}"
+        self, source: Path, source_digest: str, fingerprint: FileFingerprint
+    ) -> tuple[Path, FileFingerprint, bool]:
+        primary = self._destination_for(source)
+        self._make_archive_directory(primary.parent)
+        collision = primary.with_name(f"{primary.name}.sha256-{source_digest}")
+        temporary = primary.with_name(
+            f".{primary.name}.partial-{os.getpid()}-{uuid.uuid4().hex}"
         )
+        staged = None
         try:
-            shutil.copyfile(source, temporary)
-            os.chmod(temporary, 0o600)
-            if self._sha256(temporary) != source_digest:
-                raise OSError("destination checksum mismatch")
-            if self._fingerprint(source) != fingerprint:
-                raise OSError("source changed during archive copy")
-            with temporary.open("rb") as handle:
-                os.fsync(handle.fileno())
-            os.replace(temporary, destination)
+            for destination in (primary, collision):
+                try:
+                    found = self._fingerprint(destination)
+                except FileNotFoundError:
+                    if staged is None:
+                        shutil.copyfile(source, temporary)
+                        os.chmod(temporary, 0o600)
+                        if self._sha256(temporary) != source_digest:
+                            raise OSError("destination checksum mismatch")
+                        if self._fingerprint(source) != fingerprint:
+                            raise OSError("source changed during archive copy")
+                        with temporary.open("rb") as handle:
+                            os.fsync(handle.fileno())
+                        staged = self._fingerprint(temporary)
+                    try:
+                        os.link(temporary, destination)
+                    except FileExistsError:
+                        found = self._fingerprint(destination)
+                    else:
+                        temporary.unlink()
+                        published = self._fingerprint(destination)
+                        # Linking and unlinking the staging name update ctime.
+                        if published[:4] != staged[:4]:
+                            raise OSError("destination changed during archive publish")
+                        return destination, published, True
+                if self._sha256(destination) == source_digest:
+                    if self._fingerprint(destination) != found:
+                        raise OSError("destination changed while hashing")
+                    return destination, found, False
+            raise OSError("hash-addressed archive collision")
         finally:
-            if temporary.exists():
-                temporary.unlink()
-        return destination, True
+            temporary.unlink(missing_ok=True)
 
-    def _archive_one(self, source: Path, result: ArchiveResult) -> None:
-        fingerprint = self._fingerprint(source)
+    def _archive_one(
+        self, source: Path, fingerprint: FileFingerprint, result: ArchiveResult
+    ) -> tuple[VerifiedCopy, Path, str]:
         source_digest = self._sha256(source)
         if self._fingerprint(source) != fingerprint:
             raise OSError("source changed while hashing")
-        destination, created = self._verified_destination(
+        destination, archived_fingerprint, created = self._verified_destination(
             source, source_digest, fingerprint
         )
         self._ensure_manifest(source_digest, destination)
@@ -200,34 +405,181 @@ class LogArchiver:
             self.logger.info("Archived %s", source.name)
         else:
             result.already_archived += 1
-        if not self.config.prune:
+        relative = destination.relative_to(self.config.archive_root).as_posix()
+        # Device numbers can change on reattachment, so keep them in memory only.
+        return VerifiedCopy(fingerprint[1:], relative, archived_fingerprint[1:]), destination, source_digest
+
+    def _committed_backup(self, days: set[str], result: ArchiveResult) -> dict[str, dict[str, Path]] | None:
+        """Map each archive path in a committed encrypted backup part of these days
+        to its SHA-256s, each with the part that holds it.
+
+        Returns None, keeping every Mac copy, when the backup cannot be read.
+        """
+        root, mount = self.config.backup_root, self.config.backup_mount
+        if root is None or mount is None:
+            reason = "no encrypted backup location is configured"
+        else:
+            try:
+                mount_path = mount.resolve(strict=True)
+                if self.config.require_mounted_destination and not mount_path.is_mount():
+                    raise OSError(f"{mount_path} is not mounted")
+                if not root.is_dir() or not root.resolve(strict=True).is_relative_to(mount_path):
+                    raise OSError(f"{root} is missing or not on {mount_path}")
+                members: dict[str, dict[str, Path]] = {}
+                for day in sorted(days):
+                    for base in committed_parts(root, day):
+                        for digest, relative in read_members(base):
+                            members.setdefault(relative, {}).setdefault(digest, base)
+                return members
+            except (OSError, ValueError, BackupError) as error:
+                reason = f"cannot read the encrypted backup: {error}"
+        result.failures += 1
+        self.logger.error("Kept every Mac copy this run: %s", reason)
+        return None
+
+    def _flush_archive(self, destinations: list[Path]) -> None:
+        # Storage is a USB disk: F_FULLFSYNC empties the drive's write cache,
+        # which plain fsync leaves alone on macOS.
+        root = self.config.archive_root
+        directories: set[Path] = set()
+        for destination in destinations:
+            fsync_path(destination, strict=True)
+            parent = destination.parent
+            while parent != root and parent != parent.parent:
+                directories.add(parent)
+                parent = parent.parent
+        for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+            fsync_path(directory, strict=True)
+        fsync_path(root, strict=True)
+        fsync_path(self._manifest_path, strict=True)
+
+    def _flush_backup(self, parts: set[Path]) -> None:
+        # Innie is an SD card. Force each part this run relies on to the card
+        # rather than trust how the backup job flushed it. A part that has gone
+        # since it was read fails to open, which keeps every Mac copy.
+        for base in sorted(parts):
+            for suffix in (".tar.zst.age", ".members", ".sha256"):
+                fsync_path(Path(f"{base}{suffix}"), strict=True)
+        fsync_path(self.config.backup_root, strict=True)
+
+    def _prune(self, archived: list[tuple[Path, FileFingerprint, Path, Path]], result: ArchiveResult) -> None:
+        try:
+            self._flush_archive([destination for _, _, destination, _ in archived])
+            self._flush_backup({part for *_, part in archived})
+        except OSError as error:
+            result.failures += 1
+            self.logger.error("Kept %d local log(s): cannot flush the archive and its encrypted backup to disk: %s",
+                              len(archived), error)
             return
-        if self._fingerprint(source) != fingerprint:
-            raise OSError("source changed before local prune")
-        source.unlink()
-        result.pruned += 1
-        self.logger.info("Pruned verified local copy %s", source.name)
+        for source, fingerprint, _, _ in archived:
+            try:
+                if self._fingerprint(source) != fingerprint:
+                    raise OSError("source changed before local prune")
+                source.unlink()
+            except OSError as error:
+                result.failures += 1
+                self.logger.error("Kept local %s: %s", source.name, error)
+                continue
+            result.pruned += 1
+            self.logger.info("Pruned verified local copy %s", source.name)
 
     def run(self, *, check_only: bool = False) -> ArchiveResult:
         result = ArchiveResult()
         if not self._destination_ready():
             result.failures += 1
             return result
-        candidates = self._candidates(self.clock())
+        try:
+            source_names, candidates = self._candidates(self.clock())
+        except OSError as error:
+            result.failures += 1
+            self.logger.error("Cannot scan log source: %s", error)
+            return result
         if check_only:
             result.skipped = len(candidates)
             self.logger.info("Archive check found %d eligible closed log(s)", len(candidates))
             return result
+        self._manifest_lines = None
+        # The index only skips files that stay on the Mac. A file about to be
+        # pruned always gets a fresh content check first.
+        index_path = self.config.index_path
+        previous = None
+        try:
+            self._manifest_state, manifest_terminated = self._inspect_manifest()
+            if not manifest_terminated:
+                with self._open_manifest_for_append() as handle:
+                    self._prepare_manifest(handle)
+                result.failures += 1
+                self.logger.error("SHA256SUMS had an unterminated final record; added the missing newline")
+            if index_path is not None:
+                archive = str(self.config.archive_root.resolve())
+                if manifest_terminated:
+                    previous = self._read_index(index_path, archive)
+        except OSError as error:
+            result.failures += 1
+            self.logger.error("Cannot check archive state: %s", error)
+            return result
+        verified = {name: copy for name, copy in (previous or {}).items() if name in source_names}
+        committed: dict[str, dict[str, Path]] | None = None
+        backed_up: set[str] = set()
+        if self.config.prune:
+            relatives = {}
+            for source in candidates:
+                try:
+                    relatives[source] = self._destination_for(source).relative_to(self.config.archive_root).as_posix()
+                except OSError:
+                    continue
+            days = {"-".join(relative.split("/")[1:4]) for relative in relatives.values()}
+            committed = self._committed_backup(days, result) if days else {}
+            if committed:
+                names = {COLLISION_SUFFIX.sub("", relative) for relative in committed}
+                backed_up = {source.name for source, relative in relatives.items() if relative in names}
+            if backed_up:
+                try:
+                    # A disk that refuses F_FULLFSYNC refuses it for every file.
+                    # Finding out before hashing keeps waiting logs on the index.
+                    fsync_path(self.config.archive_root, strict=True)
+                    fsync_path(self.config.backup_root, strict=True)
+                except OSError as error:
+                    result.failures += 1
+                    self.logger.error("Kept every Mac copy this run: cannot flush to disk: %s", error)
+                    backed_up = set()
+        archived: list[tuple[Path, FileFingerprint, Path, Path]] = []
         for source in candidates:
+            cached = verified.pop(source.name, None)
             try:
-                self._archive_one(source, result)
+                fingerprint = self._fingerprint(source)
+                prunable = source.name in backed_up
+                if (not prunable and cached is not None and cached.source == fingerprint[1:]
+                        and self._archive_copy_matches(cached)):
+                    verified[source.name] = cached
+                    result.skipped_by_index += 1
+                    continue
+                copy, destination, digest = self._archive_one(source, fingerprint, result)
+                # Two copies must remain: the verified Storage copy and the same
+                # bytes in a committed encrypted backup part.
+                part = committed.get(copy.relative, {}).get(digest) if prunable else None
+                if part is not None:
+                    archived.append((source, fingerprint, destination, part))
+                elif index_path is not None:
+                    verified[source.name] = copy
             except OSError as error:
                 result.failures += 1
                 self.logger.error("Kept local %s: %s", source.name, error)
+        if archived:
+            self._prune(archived, result)
+        if index_path is not None and self._manifest_state is not None and verified != previous:
+            try:
+                if not self._manifest_covers(self._stat_manifest(), self._manifest_state):
+                    raise OSError("archive manifest changed during run")
+                self._write_index(index_path, archive, self._manifest_state, verified)
+            except OSError as error:
+                result.failures += 1
+                self.logger.error("Cannot save archive index %s: %s", index_path, error)
         self.logger.info(
-            "Archive run archived=%d already_archived=%d pruned=%d failures=%d",
+            "Archive run archived=%d already_archived=%d skipped_by_index=%d pruned=%d failures=%d",
             result.archived,
             result.already_archived,
+            result.skipped_by_index,
             result.pruned,
             result.failures,
         )
@@ -276,9 +628,9 @@ def main() -> int:
         type=int,
         default=int(os.environ.get("CLIPROXY_LOG_MIN_AGE_SECONDS", "3600")),
     )
-    parser.add_argument(
-        "--archive-only", action="store_true", help="Verify archive copies but keep local logs"
-    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--archive-only", action="store_true", help="Keep local logs (the default)")
+    mode.add_argument("--prune", action="store_true", help="Delete local logs after archive verification")
     parser.add_argument(
         "--check-only", action="store_true", help="Check mount and report eligible logs"
     )
@@ -291,10 +643,9 @@ def main() -> int:
     if args.min_age_seconds < 60:
         parser.error("--min-age-seconds must be at least 60")
 
-    logger = build_logger(
-        project_root / "ops" / "runtime" / "archive.log", verbose=args.verbose
-    )
-    lock_path = project_root / "ops" / "runtime" / "archive.lock"
+    runtime = project_root / "ops/runtime"
+    logger = build_logger(runtime / "archive.log", verbose=args.verbose)
+    lock_path = runtime / "archive.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("w", encoding="utf-8") as lock:
         try:
@@ -307,7 +658,10 @@ def main() -> int:
             archive_root=args.destination,
             mount_point=args.mount_point,
             min_age_seconds=args.min_age_seconds,
-            prune=not args.archive_only,
+            prune=args.prune,
+            index_path=runtime / "archive-index.json",
+            backup_root=Path(os.environ.get("CLIPROXY_LOG_BACKUP_ROOT", DEFAULT_BACKUP_ROOT)),
+            backup_mount=Path(os.environ.get("CLIPROXY_LOG_BACKUP_MOUNT", DEFAULT_BACKUP_MOUNT)),
         )
         result = LogArchiver(config, logger=logger).run(check_only=args.check_only)
     return 1 if result.failures else 0

@@ -17,7 +17,8 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from ops import fleet_monitor as monitor, fleet_monitor_probe as probe
+from ops import fleet_mac, fleet_monitor as monitor, fleet_monitor_probe as probe
+from ops import claude_usage_resets
 
 
 NOW = datetime(2026, 11, 18, 18, tzinfo=timezone.utc)
@@ -504,13 +505,16 @@ class MonitorTests(unittest.TestCase):
         self.assertIn("New codex_cliproxy sessions start on the Mac", opening)
         # The wrapper picks a host only at session start, so open sessions need a restart.
         self.assertIn("restart open ones or use codex_cliproxy_mac", opening)
-        self.assertNotIn("Select the _mac profile", opening)
+        self.assertNotIn("Select codex_cliproxy_mac for Codex sessions", opening)
         self.assertEqual(alerts(clean), [])
         self.assertEqual(alerts(clean), ["Will health checks recovered."])
         # Egress loss leaves /healthz green, which the Codex wrapper cannot see.
         egress_down = host_report(egress="down")
         self.assertEqual(alerts(egress_down), [])
-        self.assertIn("Select the _mac profile for Codex-family", alerts(egress_down)[0])
+        self.assertEqual(alerts(egress_down), [
+            "Will egress down for api.anthropic.com. "
+            "Select codex_cliproxy_mac for Codex sessions. claude_cliproxy fails over on network faults."
+        ])
 
     def test_will_down_text_promises_the_mac_only_when_the_mac_is_healthy(self):
         state = {}
@@ -524,6 +528,87 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(monitor.status_alerts(state, both_down, None), [])
         self.assertEqual(monitor.status_alerts(state, both_down, None),
                          ["Will proxy unreachable.", "Mac proxy down. Check the local fallback."])
+
+    def test_paused_ticks_skip_mac_collection_and_resume_without_recovery_text(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(monitor, "DAILY_AT", time(23, 59)),
+              patch.object(monitor, "run_host") as run,
+              patch.object(monitor, "run_parity", return_value={"status": "equal"}) as parity,
+              patch.object(monitor, "notify_message", return_value=monitor.TEXT_SENT) as notify):
+            root = Path(directory)
+            fleet_mac.write_marker(root, None, ["cli-proxy-api"])
+            marker = fleet_mac.read_marker(root)
+            monitor.write_json(root / "monitor-state.json", {
+                "salt": SALT, "health_alerts": {"mac-unreachable": True},
+                "pending_alerts": {"messages": [monitor.MAC_DOWN],
+                                   "health_alerts": {"mac-unreachable": True}},
+            })
+            run.return_value = dict(host_report(state="unreachable"), ssh_unreachable=True)
+            for offset in (0, 300):
+                with patch.object(monitor, "now_utc", return_value=NOW + timedelta(seconds=offset)):
+                    monitor.tick(root, deepcopy(HOSTS), root, [], no_notify=False)
+            self.assertEqual([call.args[0]["name"] for call in run.call_args_list], ["will", "will"])
+            parity.assert_not_called()
+            notify.assert_called_once_with(
+                "Will is not reachable over SSH from the Mac. The Mac fallback is paused. "
+                "Run `python3 ops/fleetctl.py mac resume` on the Mac. "
+                "Open Codex sessions and named-account profiles stay on Will.", [])
+            health = monitor.read_json(root / "health.json", {})["hosts"]["m5"]
+            self.assertEqual(health["status"], "paused")
+            self.assertEqual(health["reachability"], "paused")
+            self.assertEqual(health["paused_at"], marker["paused_at"])
+            self.assertEqual(health["quota_errors"], [])
+
+            fleet_mac.marker_path(root).unlink()
+            run.return_value = host_report()
+            for offset in (600, 900):
+                with patch.object(monitor, "now_utc", return_value=NOW + timedelta(seconds=offset)):
+                    monitor.tick(root, deepcopy(HOSTS), root, [], no_notify=False)
+            self.assertEqual([call.args[0] for call in notify.call_args_list][1:],
+                             ["Will health checks recovered."])
+            self.assertEqual(monitor.read_json(root / "health.json", {})["hosts"]["m5"]["status"], "ok")
+            parity.assert_called_once()
+
+    def test_pause_rewrites_a_pending_will_alert_that_promised_the_mac(self):
+        pending = {"messages": ["Will proxy unreachable. New codex_cliproxy sessions start on the Mac.",
+                                monitor.MAC_RECOVERED, "other alert"]}
+        state = {"pending_alerts": pending}
+        will = host_report(state="unreachable")
+        monitor.refresh_pending_health_alerts(state, {"m5": host_report(state="paused"), "will": will})
+        self.assertEqual(pending["messages"], [
+            "Will proxy unreachable and the Mac fallback is paused. "
+            "Run `python3 ops/fleetctl.py mac resume` on the Mac. "
+            "Open Codex sessions and named-account profiles stay on Will.", "other alert",
+        ])
+        monitor.refresh_pending_health_alerts(state, {"m5": host_report(), "will": will})
+        self.assertEqual(pending["messages"],
+                         [monitor.will_down_message(will, host_report()), "other alert"])
+
+    def test_pause_updates_and_clears_pending_ssh_and_egress_hints(self):
+        egress = "Will egress down for claude. "
+        pending = {"messages": [
+            "Will is not reachable over SSH from the Mac.",
+            egress + "Select the _mac profile for Codex-family. claude_cliproxy fails over on network faults.",
+        ]}
+        state = {"pending_alerts": pending}
+        will = dict(host_report(state="unreachable"), ssh_unreachable=True)
+        monitor.refresh_pending_health_alerts(state, {"m5": host_report(state="paused"), "will": will})
+        self.assertEqual(pending["messages"], [
+            monitor.WILL_SSH_MAC_PAUSED, egress + monitor.EGRESS_MAC_PAUSED,
+        ])
+        monitor.refresh_pending_health_alerts(state, {"m5": host_report(), "will": will})
+        self.assertEqual(pending["messages"], [monitor.WILL_SSH_DOWN, egress + monitor.EGRESS_FALLBACK])
+
+    def test_daily_summary_reports_pause_time_instead_of_a_previous_parity_result(self):
+        paused_at = probe.iso(NOW)
+        mac = monitor.host_health(monitor.paused_report({"paused_at": paused_at}))
+        parity = {"status": "equal"}
+        summary = monitor.daily_message("fixture day", [], {"m5": mac}, parity, [])
+        self.assertIn(f"Mac: paused since {monitor.display_time(paused_at)}; parity not checked", summary)
+        self.assertNotIn("Parity: equal.", summary)
+        summary = monitor.daily_message("fixture day", [], {"m5": monitor.host_health(host_report())}, parity, [])
+        self.assertIn("Parity: equal.", summary)
+        self.assertNotIn("Mac: paused", summary)
 
     def test_short_cooldowns_share_one_episode_until_an_hour_quiet(self):
         state = {}
@@ -581,6 +666,112 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(records[0]["status"], "quota-unavailable")
         self.assertEqual(records[0]["windows"], [])
         self.assertIsNone(records[0]["source_host"])
+
+    def test_probe_reports_why_a_login_needs_signing_in(self):
+        cases = [
+            ({"requires_sign_in": True, "refresh_error": {"code": "refresh_token_expired"}}, "refresh_token_expired"),
+            ({"requires_sign_in": True}, "sign-in-required"),
+            # Deployed servers before the classifier fix leave this retrying.
+            ({"requires_sign_in": False, "refresh_error": {"code": "invalid_grant"}}, "invalid_grant"),
+            ({"refresh_error": {"code": "refresh_failed"}}, None),
+            ({"refresh_error": "unexpected shape"}, None),
+            ({"refresh_error": {"code": ["invalid_grant"]}}, None),
+            ({"disabled": True, "requires_sign_in": True}, None),
+            ({}, None),
+        ]
+        for item, expected in cases:
+            with self.subTest(item=item):
+                self.assertEqual(probe.sign_in_need(item), expected)
+        account = {"provider": "claude", "account_id": "lockdown-tag", "index": "claude-index",
+                   "item": {"id": "claude-file", "requires_sign_in": True, "access_token_expires_at": SOON,
+                            "refresh_error": {"code": "refresh_token_expired"}}}
+        row = probe.collect_account(None, account, NOW, (), {}, {})
+        self.assertEqual((row["status"], row["sign_in"], row["access_expires_at"], row["unavailable"]),
+                         ("sign-in-required", "refresh_token_expired", SOON, False))
+
+    def test_sign_in_alert_texts_once_per_host_and_rearms(self):
+        def needing(need, expires=SOON, tag="lockdown-tag"):
+            return dict(sample(tag=tag, status="sign-in-required"), sign_in=need, access_expires_at=expires)
+
+        state = {}
+        healthy = dict(sample(tag="lockdown-tag"), sign_in=None)
+        observed = {"m5": host_report([healthy]), "will": host_report([needing("refresh_token_expired")])}
+        alerts = monitor.sign_in_alerts(state, observed, NOW)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("claude t3-demo on Will can no longer renew its login (refresh_token_expired)", alerts[0])
+        self.assertIn("Sign in again before", alerts[0])
+        self.assertEqual(monitor.sign_in_alerts(state, observed, NOW), [])
+
+        # An unreachable host keeps its alert state instead of re-arming.
+        outage = {"m5": host_report([healthy]), "will": host_report(state="unreachable")}
+        self.assertEqual(monitor.sign_in_alerts(state, outage, NOW), [])
+        self.assertEqual(monitor.sign_in_alerts(state, observed, NOW), [])
+
+        # A fresh login re-arms; a later failure after access expiry says it stopped serving.
+        recovered = {"m5": host_report([healthy]), "will": host_report([healthy])}
+        self.assertEqual(monitor.sign_in_alerts(state, recovered, NOW), [])
+        self.assertEqual(state["signin_alerts"], {})
+        stopped = {"m5": host_report([healthy]),
+                   "will": host_report([needing("invalid_grant", expires="2026-11-18T17:00:00+00:00")])}
+        alerts = monitor.sign_in_alerts(state, stopped, NOW)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("on Will needs a new sign-in (invalid_grant). It no longer serves requests.", alerts[0])
+
+        # An unavailable credential keeps its deadline and says it is not serving now.
+        monitor.sign_in_alerts(state, recovered, NOW)
+        cooling = {"m5": host_report([healthy]),
+                   "will": host_report([dict(needing("refresh_token_expired"), unavailable=True)])}
+        alerts = monitor.sign_in_alerts(state, cooling, NOW)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("Sign in again before", alerts[0])
+        self.assertTrue(alerts[0].endswith("It is not serving requests now."))
+
+        # An unknown expiry is treated as already stopped.
+        monitor.sign_in_alerts(state, recovered, NOW)
+        unknown = {"m5": host_report([healthy]), "will": host_report([needing("sign-in-required", expires=None)])}
+        self.assertIn("It no longer serves requests.", monitor.sign_in_alerts(state, unknown, NOW)[0])
+
+        # Incomplete, interrupted or paused reports keep alert state.
+        kept = dict(state["signin_alerts"])
+        partial = dict(host_report([]), quota_errors=["credentials"])
+        interrupted = dict(host_report([]), uncertain=True)
+        paused = monitor.paused_report({"paused_at": SOON})
+        for report in (partial, interrupted):
+            self.assertEqual(monitor.sign_in_alerts(state, {"m5": paused, "will": report}, NOW), [])
+            self.assertEqual(state["signin_alerts"], kept)
+
+        # A complete inventory that no longer lists the credential forgets it.
+        removed = {"m5": host_report([healthy]), "will": host_report([])}
+        monitor.sign_in_alerts(state, removed, NOW)
+        self.assertEqual(state["signin_alerts"], {})
+
+    def test_sign_in_alert_uses_the_remembered_alias(self):
+        row = dict(sample(tag="lockdown-tag", status="sign-in-required"), label="account-01234567",
+                   sign_in="refresh_token_expired", access_expires_at=SOON)
+        state = {"inventory": {"lockdown-tag": {"provider": "claude", "label": "t3-lockdown", "hosts": ["will"]}}}
+        alerts = monitor.sign_in_alerts(state, {"m5": host_report([]), "will": host_report([row])}, NOW)
+        self.assertTrue(alerts[0].startswith("claude t3-lockdown on Will"))
+
+    def test_sign_in_alert_survives_a_failed_text_without_repeating(self):
+        row = dict(sample(percent=50), sign_in="refresh_token_expired", access_expires_at=SOON)
+        with (tempfile.TemporaryDirectory() as directory, patch.object(monitor, "DAILY_AT", time(23, 59, 59)),
+              patch.object(monitor, "run_host") as runs,
+              patch.object(monitor, "run_parity", return_value={"status": "equal"}),
+              patch.object(monitor, "notify_message", side_effect=[
+                  monitor.TEXT_NOT_SENT, monitor.TEXT_SENT]) as notify,
+              patch("sys.stderr")):
+            root = Path(directory)
+            for tick in range(3):
+                runs.side_effect = [host_report([dict(row, sign_in=None)]), host_report([row])]
+                with patch.object(monitor, "now_utc", return_value=NOW + timedelta(minutes=5 * tick)):
+                    monitor.tick(root, deepcopy(HOSTS), root, [], no_notify=False)
+            messages = [call.args[0] for call in notify.call_args_list]
+            self.assertEqual(len(messages), 2)
+            for message in messages:
+                self.assertEqual(message.count("can no longer renew its login"), 1)
+                self.assertIn("on Will", message)
+            state = monitor.read_json(root / "monitor-state.json", {})
+            self.assertEqual(state["signin_alerts"], {"will:test-account": "refresh_token_expired"})
 
     def test_missing_sample_does_not_rearm_threshold(self):
         state = {}
@@ -724,7 +915,7 @@ class MonitorTests(unittest.TestCase):
     def test_monitor_modules_stay_compatible_with_apple_python_39(self):
         # /usr/bin/python3 is 3.9: no newer syntax, and no `X | Y` annotations evaluated at runtime.
         for name in ("fleet_monitor", "fleet_monitor_probe", "fleet_quota_chart", "fleetctl",
-                     "fleet_routing", "claude_usage_resets"):
+                     "fleet_mac", "fleet_routing", "claude_usage_resets"):
             source = (monitor.OPS / (name + ".py")).read_text(encoding="utf-8")
             tree = ast.parse(source, feature_version=(3, 9))
             if "from __future__ import annotations" in source:
@@ -742,6 +933,20 @@ class MonitorTests(unittest.TestCase):
                     self.assertFalse(any(isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitOr) for n in ast.walk(note)),
                                      f"{name}.py line {note.lineno} uses a runtime X | Y annotation")
 
+
+
+class ClaudeUsageResetsOnAppleSystemPythonTest(unittest.TestCase):
+    """This file runs under /usr/bin/python3 (3.9), where fromisoformat takes only 3 or 6 fraction digits."""
+
+    def test_claim_pins_and_go_times_accept_any_fraction_length(self):
+        pin = claude_usage_resets.parse_iso("2026-11-18T02:00:01.0021Z")
+        self.assertEqual(pin, claude_usage_resets.parse_iso("2026-11-18T02:00:01.002100000Z"))
+        self.assertEqual(claude_usage_resets.parse_go_time("2026-11-25T04:52:27.123456789Z"),
+                         claude_usage_resets.parse_go_time("2026-11-25T04:52:27.123456Z"))
+
+    def test_now_iso_always_has_six_fraction_digits(self):
+        stamp = claude_usage_resets.now_iso()
+        self.assertRegex(stamp, r"T\d{2}:\d{2}:\d{2}\.\d{6}[+-]\d{2}:\d{2}$")
 
 if __name__ == "__main__":
     unittest.main()

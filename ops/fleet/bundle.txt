@@ -12,6 +12,7 @@ ops/fleet/exceptions.json
 ops/fleet/hosts.json
 ops/fleet/paths.json
 ops/fleet_bundle.py
+ops/fleet_mac.py
 ops/fleet_routing.py
 ops/fleetctl.py
 ops/instance_root.py
@@ -22,3 +23,5 @@ ops/fleet_monitor_probe.py
 ops/fleet_quota_chart.py
 ops/claude_usage_resets.py
 ops/com.rever.cliproxy-fleet-monitor.plist
+ops/backup_log_archive.py
+ops/com.rever.cliproxy-log-backup.plist
