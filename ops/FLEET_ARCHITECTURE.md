@@ -81,8 +81,8 @@ Three ideas explain most of the picture:
 ### 2.1 Two hosts, one release, checked for parity
 
 **What it is.** Will (Linux, AMD64, always on) is the primary. The M5 Mac (Docker Desktop, ARM64)
-runs the same release as a local fallback at `127.0.0.1:8317`. Both run `v8.0.66-fleet.4`, built
-from source `4a1d49c3`. [fleet-release.json](fleet-release.json) pins the image ID for each
+runs the same release as a local fallback at `127.0.0.1:8317`. Both run `v8.0.66-fleet.8`, built
+from source `c36f6b9a`. [fleet-release.json](fleet-release.json) pins the image ID for each
 architecture, and both Compose files use those IDs with `pull_policy: never`
 ([docker-compose.yml](../docker-compose.yml),
 [instances/will/docker-compose.yml](instances/will/docker-compose.yml)).
@@ -568,12 +568,13 @@ different approach ([FLEET.md](FLEET.md#operations-on-november-18-2026), prechec
 | Location | What it is | Consequence |
 | --- | --- | --- |
 | `/Users/rever/cliproxy` on the Mac | Instance root for Compose, local config, logs, and private state. Since the November 18 cutover the installed jobs and new T3 sessions use the bundle, not its checkout paths. | A pull, checkout, or uncommitted edit no longer changes a job or new session. Compose inputs here are still live. |
-| `~/cliproxy-live/ops` on the Mac | Unit 2b's separate bundle root, live since November 18. It supplies the watchdog and archiver LaunchAgents, the five T3 Claude launcher paths, the Codex fallback launcher for `codex_cliproxy` and, since November 21, `codex_kimi_mac`, and the monitor LaunchAgent. | `fleetctl ship` publishes the allowlist from a recorded commit. The jobs use `CLIPROXY_ROOT` to find the instance. |
+| `~/cliproxy-live/ops` on the Mac | Unit 2b's separate bundle root, live since November 18. It supplies the watchdog and archiver LaunchAgents, the five T3 Claude launcher paths, the Codex fallback launcher for `codex_cliproxy` and, since November 21, `codex_kimi_mac`, the monitor LaunchAgent, and the encrypted log backup LaunchAgent. | `fleetctl ship` publishes the allowlist from a recorded commit. The jobs use `CLIPROXY_ROOT` to find the instance. |
 | `~/cliproxy` on Will | The instance and a hand-copied ops subset. Unit 2c will ship into its existing `ops/` directory. | The ship leaves private runtime state and unmanaged files where they are. |
 | `ops/runtime/` on each host | Private state, ignored by git: backups, receipts, bounded logs, the failover log. | It can contain secrets. Never commit it. Check a receipt before copying it into `ops/evidence/`. |
 | `ops/evidence/` | Sanitized, tracked records and as-run scripts of activations and measurements. | Maintained live tools and their tests live in `ops/`. |
 | `config.yaml`, `.env`, `auths/` | Per-host secrets. | Keep them on the instance that owns them. |
-| `/Volumes/Innie/backups/llm-logs/cliproxy/m5/live/` | The Mac's log archive since November 18. | See below. |
+| `/Volumes/Storage/backups/llm-logs/cliproxy/m5/live/` | The Mac's log archive since November 25 (Innie from November 18). | See below. |
+| `/Volumes/Innie/backups/llm-logs-encrypted/cliproxy/m5/` | Encrypted daily parts of that archive, written by `backup_log_archive.py`, never deleted. | [README.md](README.md#encrypted-backup-of-the-archive) |
 
 The checkout used to provide both the ops code and its working data. A checkout
 edit could reach launchd within 120 or 300 seconds, or T3 on the next session.
@@ -605,13 +606,20 @@ token file would invalidate each other, so each host logs in separately to the s
 ([FLEET.md](FLEET.md#running-fleet)). For the same reason, do not restart CLIProxy during a token
 refresh ([README.md](README.md#oauth-health-and-reauthentication)).
 
-**Why logs archive to Innie.** The Mac sets `logs-max-total-size-mb: 0`, because CLIProxy's
+**Why logs archive to Storage.** The Mac sets `logs-max-total-size-mb: 0`, because CLIProxy's
 cleaner deletes without verifying an archive first. A separate job copies closed logs to an
-archive drive, verifies them by SHA-256 and only then prunes. Until November 18 the archive was on
+archive drive and verifies them by SHA-256. It pruned verified copies until November 22, then
+ran `--archive-only` and kept every Mac copy, which reached 25.4 GiB by November 28. On
+November 29 Andrew chose to prune again with `--prune`, but only once the same bytes are both
+on Storage and in a committed encrypted backup part on Innie, so two copies always remain. Until November 18 the archive was on
 TheCloud. That NAS share filled up, so nothing was archived or pruned and the Mac data volume fell
-to about 6 GiB free. Andrew chose Innie, a local drive with about 600 GiB free; the T9 drive was
-skipped because it had just thrown a disk error ([README.md](README.md#log-retention)). Will uses
-a 1,024 MB cap with no archive, which is why the log cap is a host-specific path and not drift.
+to about 6 GiB free. Andrew chose Innie, a local drive, on November 18, and moved the archive to
+Storage on November 25 ([README.md](README.md#log-retention)). The T9 drive, which shares Storage's
+physical disk, was skipped on November 18 after a disk error. Will uses
+a temporary 61,440 MiB cap while the disk12 log mover
+([PR #35](https://github.com/andrewfree/CLIProxyAPI/pull/35)) is prepared, and has no archive copy
+until that lands. Fleet parity treats the log cap
+as a host-specific setting.
 
 ### 2.9 Keys and secrets
 
@@ -724,7 +732,7 @@ and skips the stop only when Docker is `down`. See
 | A restart could select a different release | Image IDs with `pull_policy: never` | Compose files; `fleet-release.json` | [FLEET.md](FLEET.md#running-fleet) |
 | A release passed health checks and failed inference (`v8.0.66-fleet.2`) | Mac first, then a live inference gate, then Will | Release procedure | [FLEET.md](FLEET.md#running-fleet) |
 | Codex CLI slept for days on a long `Retry-After` | The header is omitted above one minute | Fleet release (server) | [FLEET.md](FLEET.md#running-fleet) |
-| The log archive filled and the Mac nearly ran out of disk | Archive moved to Innie | `ops/com.rever.cliproxy-log-archive.plist` | [README.md](README.md#log-retention) |
+| The log archive filled and the Mac nearly ran out of disk | Archive moved to Innie, then Storage | `ops/com.rever.cliproxy-log-archive.plist` | [README.md](README.md#log-retention) |
 | Review agents printed keys into transcripts | Client keys, the Z.ai key and the NVIDIA key rotated; reviewers get masked dumps only | Host config; working practice | [FLEET.md](FLEET.md#operations-on-november-18-2026) |
 
 ## 4. What is still manual or accepted

@@ -59,6 +59,19 @@ OAUTH_HEADERS = {
 GRANT_ID_RE = re.compile(r"^[a-z0-9_-]{1,40}$")
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+# status reads every account, so it retries a usage read once and only on a server
+# error; a 429 means the 300 s polling spacing was not met, and a retry 30 s later
+# would hit it again. claim and watch keep the longer backoff.
+STATUS_USAGE_TRIES = 2
+STATUS_USAGE_WAIT_SECONDS = 30
+STATUS_RETRY_STATUS = {500, 502, 503, 504}
+# The proxy's api-call route times out at 60 s and answers 502; wait longer, so a
+# slow upstream comes back as that account's error and not as a lost connection.
+MGMT_TIMEOUT_SECONDS = 75
+# The usage API's weekly resets_at jitters by about a second between reads.
+RESET_TOLERANCE_SECONDS = 120.0
+# Weekly windows are seven days apart; a tolerance below one day cannot match the wrong one.
+MAX_RESET_TOLERANCE_SECONDS = 86400.0
 
 
 class ResetError(RuntimeError):
@@ -82,7 +95,22 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRed
 
 
 def now_iso() -> str:
-    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    # Keep microseconds: watches compare these stamps with their own fractional
+    # clocks, and a whole-second stamp reads as earlier than a same-second start.
+    return datetime.datetime.now().astimezone().isoformat(timespec="microseconds")
+
+
+def parse_iso(value: Any) -> datetime.datetime:
+    """Parse an ISO 8601 timestamp with an offset or Z; raise ResetError otherwise."""
+    if not isinstance(value, str):
+        raise ResetError(f"timestamp {value!r} is not a string")
+    try:
+        parsed = datetime.datetime.fromisoformat(normalize_fraction(value.replace("Z", "+00:00")))
+    except ValueError as err:
+        raise ResetError(f"timestamp {value!r} is not ISO 8601") from err
+    if parsed.tzinfo is None:
+        raise ResetError(f"timestamp {value!r} has no UTC offset")
+    return parsed
 
 
 def load_management_key(root: pathlib.Path) -> str:
@@ -107,7 +135,7 @@ class Proxy:
             headers={"Authorization": "Bearer " + self.key, "Content-Type": "application/json"},
         )
         try:
-            with OPENER.open(req, timeout=60) as resp:
+            with OPENER.open(req, timeout=MGMT_TIMEOUT_SECONDS) as resp:
                 self.answered = True
                 return json.load(resp)
         except urllib.error.HTTPError:
@@ -119,6 +147,11 @@ class Proxy:
     def claude_accounts(self) -> list[dict[str, Any]]:
         files = self.mgmt("/v0/management/auth-files")["files"]
         return [f for f in files if f.get("provider") == "claude"]
+
+    def claude_credentials(self) -> dict[str, dict[str, Any]]:
+        """The proxy's own view of each Claude account (cooldowns, latest failures), by email."""
+        files = self.mgmt("/v8/management/credentials").get("files") or []
+        return {f.get("email"): f for f in files if f.get("provider") == "claude"}
 
     def upstream(self, email: str, method: str, url: str, body: dict[str, Any] | None = None) -> tuple[int, Any]:
         account = next((a for a in self.claude_accounts() if a.get("email") == email), None)
@@ -180,7 +213,8 @@ def limit_percent(summary: dict[str, Any], limit: str) -> int | None:
 
 
 def fetch_usage(proxy: Proxy, email: str, tries: int = 6, wait: float = 60,
-                sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
+                sleep: Callable[[float], None] = time.sleep,
+                retry_status: set[int] | None = None) -> dict[str, Any]:
     """Read usage, backing off on 429/5xx. The usage endpoint rate-limits frequent polls."""
     status = None
     for attempt in range(1, tries + 1):
@@ -189,7 +223,7 @@ def fetch_usage(proxy: Proxy, email: str, tries: int = 6, wait: float = 60,
             if not isinstance(body, dict):
                 raise ResetError(f"usage endpoint returned an unreadable body for {email}")
             return summarize_usage(body)
-        if status not in RETRYABLE_STATUS or attempt == tries:
+        if status not in (RETRYABLE_STATUS if retry_status is None else retry_status) or attempt == tries:
             break
         print(f"{now_iso()} usage HTTP {status}; retry {attempt}/{tries - 1} in {wait:g}s", file=sys.stderr, flush=True)
         sleep(wait)
@@ -216,6 +250,40 @@ def check_claimable(summary: dict[str, Any], grant_id: str) -> dict[str, Any]:
     return grant
 
 
+def require_min_percent(summary: dict[str, Any], limit: str, minimum: int, email: str) -> None:
+    """Refuse unless the fresh read reports a finite `limit` usage of at least `minimum` percent."""
+    name = "Weekly" if limit.lower() in ("all", "weekly") else limit
+    percent = limit_percent(summary, limit)
+    if percent is None:
+        raise ResetError(f"{name} limit is missing from the usage response for {email}; "
+                         f"cannot check the required {minimum}%")
+    try:
+        finite = not isinstance(percent, bool) and isinstance(percent, (int, float)) and math.isfinite(percent)
+    except OverflowError:
+        finite = False  # an integer too large for a float
+    if not finite:
+        raise ResetError(f"{name} usage percent is not a finite number ({type(percent).__name__})")
+    if percent < minimum:
+        raise ResetError(f"{name} usage {percent}% is below required {minimum}%")
+
+
+def require_weekly_window(summary: dict[str, Any], pinned: str, tolerance: float) -> None:
+    """Refuse unless the fresh weekly reset time is within `tolerance` seconds of the pin.
+
+    The usage API recomputes resets_at on each read, so it drifts by about a
+    second around the true boundary (2026-11-18: 02:00:00.932 and 02:00:01.002
+    for a 02:00:00 pin). A different weekly window is days away, so a tolerance
+    of minutes absorbs the jitter and still rejects the wrong week.
+    """
+    reported = summary.get("weekly_resets_at")
+    if reported is None:
+        raise ResetError("usage response has no weekly reset time; cannot check the pinned window")
+    drift = abs((parse_iso(reported) - parse_iso(pinned)).total_seconds())
+    if drift > tolerance:
+        raise ResetError(f"weekly window resets {reported}, {drift:.3f}s from pinned {pinned} "
+                         f"(tolerance {tolerance:g}s)")
+
+
 def request_id_for(state_dir: pathlib.Path, email: str, grant_id: str) -> str:
     """Return the persisted request_id for this account and grant, creating it once."""
     path = state_dir / "request-ids.json"
@@ -232,10 +300,22 @@ def request_id_for(state_dir: pathlib.Path, email: str, grant_id: str) -> str:
 
 def claim(proxy: Proxy, email: str, grant_id: str, state_dir: pathlib.Path, receipt_path: pathlib.Path,
           dry_run: bool, sleep: Callable[[float], None] = time.sleep,
-          min_fable_percent: int | None = None, host: str | None = None,
+          min_fable_percent: int | None = None, min_weekly_percent: int | None = None,
+          weekly_resets_at: str | None = None,
+          reset_tolerance: float | None = None, host: str | None = None,
           status_hint: str = "status --host local") -> dict[str, Any]:
     if min_fable_percent is not None and not 0 <= min_fable_percent <= 100:
         raise ResetError("minimum Fable percent must be between 0 and 100")
+    if min_weekly_percent is not None and not 0 <= min_weekly_percent <= 100:
+        raise ResetError("minimum weekly percent must be between 0 and 100")
+    if reset_tolerance is not None and not 0 <= reset_tolerance < MAX_RESET_TOLERANCE_SECONDS:
+        raise ResetError(f"reset tolerance must be at least 0 and below {MAX_RESET_TOLERANCE_SECONDS:g} seconds")
+    if reset_tolerance is not None and weekly_resets_at is None:
+        raise ResetError("a reset tolerance needs --weekly-resets-at; without a pin it would check nothing")
+    if reset_tolerance is None:
+        reset_tolerance = RESET_TOLERANCE_SECONDS
+    if weekly_resets_at is not None:
+        parse_iso(weekly_resets_at)  # reject a malformed pin before any network call
     receipt: dict[str, Any] = {"started_at": now_iso(), "account": email, "grant_id": grant_id, "dry_run": dry_run}
     if host is not None:
         receipt["host"] = host
@@ -245,19 +325,14 @@ def claim(proxy: Proxy, email: str, grant_id: str, state_dir: pathlib.Path, rece
     org = profile["organization"]["uuid"]
     receipt["before"] = before = fetch_usage(proxy, email, sleep=sleep)
     if min_fable_percent is not None:
-        percent = limit_percent(before, "Fable")
-        if percent is None:
-            raise ResetError(f"Fable limit is missing from the usage response for {email}; "
-                             f"cannot check the required {min_fable_percent}%")
-        try:
-            finite = not isinstance(percent, bool) and isinstance(percent, (int, float)) and math.isfinite(percent)
-        except OverflowError:
-            finite = False  # an integer too large for a float
-        if not finite:
-            raise ResetError(f"Fable usage percent is not a finite number ({type(percent).__name__})")
-        if percent < min_fable_percent:
-            raise ResetError(f"Fable usage {percent}% is below required {min_fable_percent}%")
+        require_min_percent(before, "Fable", min_fable_percent, email)
         receipt["min_fable_percent"] = min_fable_percent
+    if min_weekly_percent is not None:
+        require_min_percent(before, "weekly", min_weekly_percent, email)
+        receipt["min_weekly_percent"] = min_weekly_percent
+    if weekly_resets_at is not None:
+        require_weekly_window(before, weekly_resets_at, reset_tolerance)
+        receipt["weekly_resets_at_pin"] = {"pinned": weekly_resets_at, "tolerance_seconds": reset_tolerance}
     check_claimable(before, grant_id)
     request_id = request_id_for(state_dir, email, grant_id)
     receipt["request"] = {"url": CLAIM_URL.format(org="<org>"),
@@ -332,21 +407,162 @@ def format_status(email: str, tier: str | None, summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def proxy_view(credential: dict[str, Any] | None, error: str | None = None) -> dict[str, Any]:
+    """Reduce a v8 credentials entry to its cooldowns and each model's latest failure, newest first.
+
+    `available` is False when the proxy's view could not be read or has no
+    entry for the account; `error` then says why. `failures` is None when the
+    entry carries no `model_failures` (a proxy before fleet.5, or one running
+    without an auth manager) and empty when the proxy recorded none.
+    """
+    if credential is None:
+        return {"available": False, "error": error or "the proxy has no entry for this account",
+                "status": None, "disabled": None, "unavailable": None, "requires_sign_in": None,
+                "cooldowns": [], "failures": None}
+    raw_cooldowns = credential.get("cooldowns")
+    # null means the proxy cannot see cooldowns (Home mode), not that there are none.
+    cooldowns = None if raw_cooldowns is None else [
+        {k: c.get(k) for k in ("scope", "model_key", "reason", "retry_at", "remaining_seconds")}
+        for c in raw_cooldowns if isinstance(c, dict)]
+    raw = credential.get("model_failures")
+    failures = None
+    if isinstance(raw, dict):
+        failures = sorted(({"model": model, "http_status": f.get("http_status"), "code": f.get("code"),
+                            "type": f.get("type"), "at": f.get("at")}
+                           for model, f in raw.items() if isinstance(f, dict)),
+                          key=failure_time, reverse=True)
+    return {"available": True, "error": None, "status": credential.get("status"),
+            "disabled": credential.get("disabled") is True, "unavailable": credential.get("unavailable") is True,
+            "requires_sign_in": credential.get("requires_sign_in") is True,
+            "cooldowns": cooldowns, "failures": failures}
+
+
+# Go writes 0-9 fractional digits; Python 3.9's fromisoformat accepts only 3 or 6.
+FRACTION_RE = re.compile(r"(T\d{2}:\d{2}:\d{2})(?:\.(\d+))?")
+
+
+def normalize_fraction(text: str) -> str:
+    """Pad or cut fractional seconds to six digits, the only lengths Python 3.9 parses besides three."""
+    return FRACTION_RE.sub(lambda m: m.group(1) + ("." + (m.group(2) + "000000")[:6] if m.group(2) else ""),
+                           text, count=1)
+
+
+def parse_go_time(value: Any) -> datetime.datetime | None:
+    if not isinstance(value, str):
+        return None
+    text = normalize_fraction(value.replace("Z", "+00:00"))
+    try:
+        parsed = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def failure_time(failure: dict[str, Any]) -> datetime.datetime:
+    """Sort key for failures; Go trims trailing zeros, so raw strings misorder within a second."""
+    return parse_go_time(failure.get("at")) or datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+
+
+def age_text(at: Any, now: datetime.datetime) -> str:
+    then = parse_go_time(at)
+    if then is None:
+        return "at an unknown time"
+    seconds = max(0, int((now - then).total_seconds()))
+    if seconds < 120:
+        return f"{seconds}s ago"
+    if seconds < 7200:
+        return f"{seconds // 60}m ago"
+    return f"{seconds // 3600}h ago"
+
+
+def format_proxy_view(view: dict[str, Any], now: datetime.datetime) -> str:
+    if not view["available"]:
+        return f"  proxy state unavailable: {view['error']}"
+    lines = []
+    cooldowns = view["cooldowns"]
+    if view["disabled"]:
+        lines.append("  proxy: disabled, never picked")
+    elif view["requires_sign_in"]:
+        lines.append(f"  proxy: needs a new sign-in, not picked (status {view['status']})")
+    elif cooldowns is None:
+        lines.append(f"  proxy: cooldowns unknown on this proxy (status {view['status']})")
+    elif not cooldowns and view["unavailable"]:
+        lines.append(f"  proxy: unavailable with no cooldown listed (status {view['status']})")
+    elif not cooldowns:
+        lines.append("  proxy: no cooldown")
+    cooldowns = cooldowns or []
+    # A whole-account cooldown is copied onto each model with the same reason; print it once.
+    account_reasons = {c["reason"] for c in cooldowns if c["scope"] != "model"}
+    for c in cooldowns:
+        if c["scope"] == "model" and c["reason"] in account_reasons:
+            continue
+        target = c["model_key"] if c["scope"] == "model" and c["model_key"] else "whole account"
+        left = c["remaining_seconds"]
+        left = f"{math.ceil(left / 60)}m left" if isinstance(left, (int, float)) else f"until {c['retry_at']}"
+        lines.append(f"  proxy cooldown: {target} {c['reason']}, {left}")
+    if view["failures"] is None:
+        lines.append("  last failures: not reported by this proxy")
+    for f in view["failures"] or []:
+        kind = f["type"] or f["code"] or "error"
+        lines.append(f"  last failure: {f['model']} HTTP {f['http_status']} {kind} {age_text(f['at'], now)} ({f['at']})")
+    return "\n".join(lines)
+
+
+def read_credentials(proxy: Proxy) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """The proxy's view of each Claude account, or an empty view and the reason it could not be read."""
+    try:
+        return proxy.claude_credentials(), None
+    except urllib.error.HTTPError as err:
+        return {}, f"/v8/management/credentials returned HTTP {err.code}"
+    except (ProxyConnectionError, ValueError, AttributeError) as err:
+        return {}, f"/v8/management/credentials could not be read ({type(err).__name__})"
+
+
 def cmd_status(proxy: Proxy, args: argparse.Namespace) -> int:
     report = []
+    failed = 0
+    credentials = None
+    now = datetime.datetime.now(datetime.timezone.utc)
     for account in proxy.claude_accounts():
         email = account.get("email")
         if args.account and email != args.account:
             continue
-        status, profile = proxy.upstream(email, "GET", PROFILE_URL)
-        tier = (profile.get("organization") or {}).get("rate_limit_tier") if status == 200 else None
-        summary = fetch_usage(proxy, email)
-        report.append({"account": email, "tier": tier, **summary})
+        if credentials is None:
+            credentials, credentials_error = read_credentials(proxy)
+        view = proxy_view(credentials.get(email), credentials_error)
+        try:
+            status, profile = proxy.upstream(email, "GET", PROFILE_URL)
+            organization = profile.get("organization") if status == 200 and isinstance(profile, dict) else None
+            tier = organization.get("rate_limit_tier") if isinstance(organization, dict) else None
+            summary = fetch_usage(proxy, email, tries=STATUS_USAGE_TRIES, wait=STATUS_USAGE_WAIT_SECONDS,
+                                  sleep=time.sleep, retry_status=STATUS_RETRY_STATUS)
+        except ProxyConnectionError:
+            # A connection lost after the proxy answered ends the report (exit 1)
+            # rather than printing one failure for every remaining account.
+            raise
+        except (ResetError, urllib.error.HTTPError) as err:
+            # One account's failed read must not hide the others, nor this
+            # account's proxy view, which often explains the failure. The
+            # management api-call route reports the proxy's own failure to reach
+            # the provider for this account (502, or 400 for a missing token) as
+            # an HTTP error, separately from the provider's own status.
+            failed += 1
+            if isinstance(err, urllib.error.HTTPError):
+                err = f"management HTTP {err.code}"
+            report.append({"account": email, "error": str(err), "proxy": view})
+            if not args.json:
+                print(f"{email}\n  usage unavailable: {err}")
+                print(format_proxy_view(view, now))
+            continue
+        report.append({"account": email, "tier": tier, **summary, "proxy": view})
         if not args.json:
             print(format_status(email, tier, summary))
+            print(format_proxy_view(view, now))
     if args.json:
         print(json.dumps({"captured_at": now_iso(), "accounts": report}, indent=2))
-    return 0 if report else 1
+    if failed:
+        print(f"error: usage could not be read for {failed} of {len(report)} account(s)", file=sys.stderr)
+    return 0 if report and not failed else 1
 
 
 def notify(message: str) -> None:
@@ -397,8 +613,9 @@ def cmd_claim(proxy: Proxy, args: argparse.Namespace) -> int:
     stamp = datetime.datetime.now().strftime("%Y%m%dT%H%M%S")
     receipt_path = args.receipt or STATE_DIR / f"claim-{args.grant}-{stamp}{'-dryrun' if args.dry_run else ''}.json"
     receipt = claim(proxy, args.account, args.grant, STATE_DIR, receipt_path, args.dry_run,
-                    min_fable_percent=args.min_fable_percent, host=getattr(args, "label", None),
-                    status_hint=status_hint(args))
+                    min_fable_percent=args.min_fable_percent, min_weekly_percent=args.min_weekly_percent,
+                    weekly_resets_at=args.weekly_resets_at, reset_tolerance=args.reset_tolerance,
+                    host=getattr(args, "label", None), status_hint=status_hint(args))
     print(json.dumps(receipt, indent=2))
     print(f"receipt: {receipt_path}", file=sys.stderr)
     return 0 if receipt["result"] in ("reset", "dry_run") else 1
@@ -585,6 +802,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--receipt", type=pathlib.Path, help="receipt path; with --host will, a path on Will")
     p.add_argument("--min-fable-percent", type=int, metavar="0..100",
                    help="refuse a claim unless a fresh read reports a finite Fable usage of at least this percent")
+    p.add_argument("--min-weekly-percent", type=int, metavar="0..100",
+                   help="refuse a claim unless a fresh read reports a finite weekly total of at least this percent")
+    p.add_argument("--weekly-resets-at", metavar="ISO8601",
+                   help="refuse a claim unless the fresh weekly reset time is within --reset-tolerance of this pin")
+    p.add_argument("--reset-tolerance", type=float, metavar="SECONDS",
+                   help=f"allowed drift for --weekly-resets-at (default {RESET_TOLERANCE_SECONDS:g})")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--yes", action="store_true", help="really redeem the grant")
     mode.add_argument("--dry-run", action="store_true", help="run every check but do not send the claim")

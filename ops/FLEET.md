@@ -132,6 +132,8 @@ the instance root for Compose, the host's logs, and private runtime state.
    checks the saved profile settings. It writes private redacted before and
    after snapshots and prints the five path strings. The shipped token helper
    replaces the locally edited copy so P0 can verify its checksum.
+   For later archive job reinstalls, follow
+   [Install or resume the log archive job](README.md#install-or-resume-the-log-archive-job).
 
    ```sh
    /bin/zsh ops/install_watchdog.sh "$bundle"
@@ -195,28 +197,71 @@ CLIPROXY_ROOT="$PWD" /opt/homebrew/bin/python3 \
 rm -f ops/runtime/watchdog.pause
 ```
 
+**Mac rollback safety.** Before any bundle rollback, disable the log archive
+job and unload it if loaded. Stop if either operation fails. The shipped
+job passes `--prune`: Andrew chose on November 29, 2026 to remove each Mac
+copy only once its Storage copy and the encrypted Innie backup both hold it. A rollback to a bundle from November 22
+to 28 passes `--archive-only` and keeps every Mac copy again. Keep the job
+disabled and unloaded when the rollback bundle's archive plist passes neither
+flag. Those bundles predate November 22, and their job pruned by default
+after archiving to an older drive. A rollback across a destination change
+also returns the job to the old drive, and P0 still reports ok because the
+installed plist matches the shipped one. Check the rollback bundle's
+`CLIPROXY_LOG_ARCHIVE_ROOT` before installing its plist.
+
+```sh
+domain="gui/$(id -u)"
+archive_label=com.rever.cliproxy-log-archive
+launchctl disable "$domain/$archive_label"
+if launchctl print "$domain/$archive_label" >/dev/null 2>&1; then
+  launchctl bootout "$domain/$archive_label"
+fi
+```
+
 **First cutover rollback.** Use the private `backup` from step 2. Restore the
-T3 paths, reinstall the saved checkout plists, and restore the token helper.
+T3 paths, the saved watchdog plist, and the token helper. Keep the saved
+archive job disabled and unloaded.
 
 ```sh
 rollback_settings=$(mktemp -d "$backup/t3-rollback.XXXXXXXX")
 node ops/repoint_claude_launchers.mjs --base-dir "$HOME/.t3" \
   --rollback --backup-dir "$rollback_settings"
-/bin/zsh ops/install_watchdog.sh "$backup"
 /usr/bin/install -m 0700 "$backup/cliproxy-codex-token" "$HOME/.local/bin/cliproxy-codex-token"
 node ops/repoint_claude_launchers.mjs --base-dir "$HOME/.t3" --report
+```
+
+Reinstall the watchdog on its own with `plist_source` set to the private
+backup. For a later bundle rollback, set `plist_source` to the shipped
+`$HOME/cliproxy-live/ops` directory instead.
+
+```sh
+plist_source="$backup"
+watchdog_label=com.rever.cliproxy-watchdog
+installed="$HOME/Library/LaunchAgents/$watchdog_label.plist"
+/usr/bin/plutil -lint "$plist_source/$watchdog_label.plist"
+if launchctl print "$domain/$watchdog_label" >/dev/null 2>&1; then
+  launchctl bootout "$domain/$watchdog_label"
+fi
+/usr/bin/install -m 0644 "$plist_source/$watchdog_label.plist" "$installed"
+launchctl enable "$domain/$watchdog_label"
+launchctl bootstrap "$domain" "$installed"
 ```
 
 Check the loaded jobs again. The saved settings take effect for new T3
 sessions. Use this checkout-path rollback for commits from before unit 2b.
 To roll back a later bundle ship, use a previously shipped bundle-aware
-commit with `ship --host m5 --commit <previous-shipped-sha> --apply`. Ship
-refuses pre-bundle commits.
+commit. Set `commit` in the shell to that full SHA, complete the archive
+disable and unload above, then run
+`python3 ops/fleetctl.py ship --host m5 --commit "$commit" --apply`. Ship
+refuses pre-bundle commits. Keep `commit` set to the rollback SHA.
 
-After a later ship or bundle rollback, reinstall the token helper and
-LaunchAgents from the bundle using step 3 whenever their tracked files
-changed. They are installed as copies. Step 3 covers the watchdog and
-archiver. Reinstall the monitor's plist with the block in
+After a later ship or bundle rollback, reinstall the token helper from the
+bundle when it changed and use the watchdog-only block above for watchdog
+plist changes. When the archive plist passes exactly one of `--archive-only`
+or `--prune` and names the current archive root, use [Install the archive plist from the active bundle](README.md#install-the-archive-plist-from-the-active-bundle)
+to resume it. That block verifies the already shipped release against `commit`
+and installs from it. LaunchAgents are installed as copies. Reinstall the
+monitor's plist with the block in
 [Install or resume on the Mac](#install-or-resume-on-the-mac) when
 `ops/com.rever.cliproxy-fleet-monitor.plist` changed. P0 reports
 `P0/com.rever.cliproxy-fleet-monitor` while an installed copy differs from the
@@ -238,7 +283,13 @@ Will is the always-on primary at `http://100.98.74.67:8317`. This address is pri
 
 `fleet-release.json` pins one application source commit, one Cursor plugin version, and the exact platform image and plugin hashes. Both images are built from the same commit. ARM64 runs on the Mac's Docker VM; AMD64 runs on Will. Compose uses immutable local image IDs with `pull_policy: never`, so a restart cannot silently select a new release. The two Compose files and owner contracts must be changed together for the next release.
 
-The current release is `v8.0.66-fleet.4`, from source `4a1d49c3c839d97411a6a29b5daa18e16212c3bf`. It adds the cloaked Claude date pin keyed to the client's Claude Code session, so the injected date no longer changes mid-conversation and rewrites cached history. Andrew approved Mac first, a live inference gate, then Will. The Mac activated at 10:00:32 and Will at 10:01:57 Pacific on November 18, 2026. Both fleet verifiers and Will's owner verifier passed, both plugins stayed registered on Will, and no persistent unrelated container changed. On each host, four Claude Code-shaped requests (streaming and non-streaming pool turns, a named `t3-gmail` turn and a subagent turn in one session) returned the exact reply with one injected date, and the second turn read 37,574 cached tokens. Each host's fleet.4 first turn read the 37,545 tokens that the Mac's fleet.3 baseline run had written just before (Will's own baseline read the same prefix), so the cached prefix survived the switch. The [activation record](evidence/fleet4-activation-20261118/README.md) has the images, checks and rollback paths.
+The current release is `v8.0.66-fleet.8`, from source `c36f6b9a99e01a11ef3cf39991e36151ba9a4746`. It treats Anthropic's expired refresh grant ("Refresh token expired") as sign-in required at the first refused renewal ([PR #54](https://github.com/andrewfree/CLIProxyAPI/pull/54)). Before, a dead Claude login retried silently and left the pool when its access token expired; now it is flagged about four hours earlier and keeps serving until that expiry. The fleet monitor's text for a login that can no longer renew ([PR #55](https://github.com/andrewfree/CLIProxyAPI/pull/55)) shipped to the Mac bundle separately the same evening. Claude Opus 5.5 and Claude Fable 5.2 reviewed the pins in [PR #56](https://github.com/andrewfree/CLIProxyAPI/pull/56). Andrew approved the activation with `promote fleet claude-signin with activity`. The Mac activated at 18:15:30 and Will at 18:16:39 Pacific on December 1, 2026. Both fleet verifiers, Will's owner verifier and P0 passed, and both inference gates passed every turn, including the named `t3-gmail` turn. The [activation record](evidence/fleet8-claude-signin-20261202/README.md) has the images, checks, exceptions and rollback paths.
+
+The previous release was `v8.0.66-fleet.7`, from source `bd51fdf09027bf9019f57a68e821698a122e9084`. It fixes the Codex client catalog: the fork built each non-OpenAI entry from the `gpt-5.5` template, which upstream's hosted catalog now marks `supported_in_api: false`, so the proxy's catalog marked only 11 of 169 models `supported_in_api` for Codex API-key logins and T3's `delegate_task` refused models such as `kimi-k3.1-pro`. [PR #49](https://github.com/andrewfree/CLIProxyAPI/pull/49) backports upstream `c39b20d45` and the `models.go` parts of `5f7c05536` and `5fec95cf4`. Fleet.7 also carries the guarded Claude pool recovery after subscription upgrades ([PR #46](https://github.com/andrewfree/CLIProxyAPI/pull/46)) and its metadata lock ([PR #47](https://github.com/andrewfree/CLIProxyAPI/pull/47)), which were built as `v8.0.66-fleet.6` ([PR #48](https://github.com/andrewfree/CLIProxyAPI/pull/48)). Fleet.6 was approved but never activated, because no quiet traffic window came on the evening of November 25 Pacific. Claude Fable 5.2 and Claude Opus 5.5 reviewed the pins in [PR #50](https://github.com/andrewfree/CLIProxyAPI/pull/50). Andrew approved the activation with `promote fleet codex-catalog with activity`, accepting dropped streams during each recreate. The Mac activated at 13:27:53 and Will at 13:30:50 Pacific on November 28, 2026. Both fleet verifiers and Will's owner verifier passed, and the Codex catalog on each host now marks 167 of 169 models `supported_in_api` instead of 11. On each host the inference gate's pool and subagent turns passed and a `kimi-k3.1-pro` request returned the exact reply. The named `t3-gmail` turn returned 429 because both Gmail-domain Claude accounts were weekly-capped; the same request to Will on fleet.5 just before the switch returned the same 429. The [activation record](evidence/fleet7-codex-catalog-20261128/README.md) has the images, checks, exceptions and rollback paths.
+
+The previous release was `v8.0.66-fleet.5`, from source `312f2ef991d0ab18d4daea3afaa27751d9473d2a`. It adds per-model failure reporting: each credential keeps the latest upstream failure for each model (HTTP status, code, upstream `error.type` and time), `GET /v8/management/credentials` reports it as `model_failures`, and `claude_usage_resets.py status` prints it under each account. Kimi K3.1 Pro and Claude Fable 5.2 reviewed [PR #41](https://github.com/andrewfree/CLIProxyAPI/pull/41). Andrew approved the activation with `promote fleet model-failures`. The Mac activated at 23:30:54 and Will at 23:33:01 Pacific on November 24, 2026. The fleet verifier passed on both hosts, and Will passed the live inference gate. The Mac's Claude gate could not pass because of account state that existed before the activation. The [activation record](evidence/fleet5-model-failures-20261125/README.md) has the images, checks, exceptions and rollback paths.
+
+The previous release was `v8.0.66-fleet.4`, from source `4a1d49c3c839d97411a6a29b5daa18e16212c3bf`. It adds the cloaked Claude date pin keyed to the client's Claude Code session, so the injected date no longer changes mid-conversation and rewrites cached history. Andrew approved Mac first, a live inference gate, then Will. The Mac activated at 10:00:32 and Will at 10:01:57 Pacific on November 18, 2026. Both fleet verifiers and Will's owner verifier passed, both plugins stayed registered on Will, and no persistent unrelated container changed. On each host, four Claude Code-shaped requests (streaming and non-streaming pool turns, a named `t3-gmail` turn and a subagent turn in one session) returned the exact reply with one injected date, and the second turn read 37,574 cached tokens. Each host's fleet.4 first turn read the 37,545 tokens that the Mac's fleet.3 baseline run had written just before (Will's own baseline read the same prefix), so the cached prefix survived the switch. The [activation record](evidence/fleet4-activation-20261118/README.md) has the images, checks and rollback paths.
 
 The previous release was `v8.0.66-fleet.3`, from source `4b93cbb545d0f37fe2fdf619f91dd58e0e2f9955`. Andrew approved deploying Mac first, verifying the upgraded account and shared pool, then deploying Will. Mac activated at 23:05:06 and Will at 23:05:44 Pacific on November 14, 2026. Both fleet verifiers and Will's owner verifier passed. The upgraded third account reported Max 20x, completed account-pinned verification, and returned complete Opus 5.5 `POOL_OK` replies through both its named route and the shared pool on each host. Both accounts ended active with no cooldowns. All 67 unrelated containers retained their IDs, images, running state, and start time.
 
@@ -311,6 +362,9 @@ For exact-model discovery and an authorized T3 task, follow [the Kimi CLIProxy r
 Since November 11, M5's proxy also serves three NVIDIA-hosted models as an OpenAI-compatible upstream, selected in T3 through `codex_cliproxy_mac`. Since November 18 Will serves the same three aliases too, so `codex_cliproxy` can select them as well (see [Operations on November 18, 2026](#operations-on-november-18-2026)). See [the NVIDIA routing guide](NVIDIA_ROUTING.md).
 
 The November 14 direct Z.ai Coding Plan activation added GLM 5.3 routes on both hosts. See [the GLM routing guide](GLM_ROUTING.md) for verified aliases, client-key layout compatibility, and the extra-reload workaround required on Will. Since November 18 the client ID `glm-5.2` maps to upstream `glm-5.3` on both hosts.
+
+On December 1, both hosts added `glm-5.4` and completed a request through
+the same Coding Plan provider. See [activation and verification](GLM_ROUTING.md#december-1-2026-activation).
 
 M1 is a client, not a third proxy host. On November 2, its T3 instance gained an enabled `codex_cliproxy` profile named `Codex - CLIProxy Will primary`, using `http://100.98.74.67:8317/v1`. The profile uses the Responses API and a local token helper. The client key has mode `0600`, and the helper has mode `0700`. Setup preserved all existing profiles and unrelated settings, and revoked its temporary T3 setup session. This profile is available for selection in new sessions. Existing threads keep their selected providers.
 
@@ -494,7 +548,10 @@ ones need a restart or `codex_cliproxy_mac`, because the Codex wrapper picks a
 host only at session start. A Will egress failure leaves `/healthz` green, so
 that text advises selecting the `_mac` profile for Codex-family. The monitor also texts when an account
 crosses 90% of a known weekly or monthly quota, becomes capped, or enters a
-proxy quota cooldown without a known active cap. The monitor remembers caps
+proxy quota cooldown without a known active cap. It texts once when a Claude,
+Codex, Kimi or Z.ai login on either host can no longer renew. That warning
+names the time the access token expires, because the proxy keeps an unexpired
+token serving after the refusal, and re-arms after a fresh login. The monitor remembers caps
 across deferred readings. The cooldown alert re-arms an hour after the
 latest observed cooldown ends. Transitions in one tick share
 a text. The first tick at or after 09:00 Mac local time sends the day's

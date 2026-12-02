@@ -14,7 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const pinnedImage = "sha256:f57649a96d5b1e8404309a5d5a25da050ea000c68f00f937f29b153a838e774f"
+const pinnedImage = "sha256:60a869754fc54f446100aac71df87a5201c37781adb2a7a9614f9833cde20bf8"
 
 var (
 	errDuplicateJSONObjectMember  = errors.New("duplicate JSON object member")

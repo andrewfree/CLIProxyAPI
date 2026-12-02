@@ -1,8 +1,8 @@
 {
-  "version": "v8.0.66-fleet.4",
+  "version": "v8.0.66-fleet.8",
   "upstream": "v8.0.66",
-  "source_commit": "4a1d49c3c839d97411a6a29b5daa18e16212c3bf",
-  "image_tag": "cliproxy-fleet:v8.0.66-fleet.4",
+  "source_commit": "c36f6b9a99e01a11ef3cf39991e36151ba9a4746",
+  "image_tag": "cliproxy-fleet:v8.0.66-fleet.8",
   "primary": {
     "host": "will.local",
     "address": "100.98.74.67",
@@ -29,8 +29,8 @@
     }
   },
   "images": {
-    "arm64": "sha256:f57649a96d5b1e8404309a5d5a25da050ea000c68f00f937f29b153a838e774f",
-    "amd64": "sha256:9e9da16e283e20da4a534d1397d4b6433a5708f4f04b6faf2d03b1367d357af6"
+    "amd64": "sha256:47b143d131c0b3cd8906f15f23cd99b0e52de11467fedfde3395d5b35824f81f",
+    "arm64": "sha256:60a869754fc54f446100aac71df87a5201c37781adb2a7a9614f9833cde20bf8"
   },
   "config_fingerprint": {
     "shared": "9213320ea278e1af86a1b512145ea9395b4e7676b9202539ed720a431b391937",

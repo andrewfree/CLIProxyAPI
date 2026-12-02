@@ -391,6 +391,43 @@ def quota_alerts(state, records, now):
     return alerts
 
 
+def sign_in_alerts(state, observed, now):
+    """Text once per host and credential when a login can no longer renew."""
+    alerts = []
+    active = state.setdefault("signin_alerts", {})
+    # A row collected past the deadline has an opaque label; prefer the remembered alias.
+    aliases = {tag: entry["label"] for tag, entry in state.get("inventory", {}).items() if entry.get("label")}
+    for host, report in observed.items():
+        place = "Will" if host == "will" else "Mac"
+        seen = set()
+        for row in report["accounts"]:
+            key = host + ":" + row["account_id"]
+            seen.add(key)
+            need = row.get("sign_in")
+            if not need:
+                active.pop(key, None)
+                continue
+            if key in active:
+                continue
+            active[key] = need
+            name = row["provider"] + " " + aliases.get(row["account_id"], row["label"])
+            expires = probes.timestamp(row.get("access_expires_at"))
+            if expires is not None and expires > now:
+                text = (f"{name} on {place} can no longer renew its login ({need}). Sign in again before "
+                        f"{display_time(row['access_expires_at'])}, when its access token expires.")
+                # A quota cooldown or a rejected access token stops routing before that time.
+                if row.get("unavailable"):
+                    text += " It is not serving requests now."
+            else:
+                text = f"{name} on {place} needs a new sign-in ({need}). It no longer serves requests."
+            alerts.append(text)
+        # Forget credentials a complete inventory no longer lists.
+        if report.get("reachability") == "ok" and not report["quota_errors"] and not report.get("uncertain"):
+            for key in [key for key in active if key.startswith(host + ":") and key not in seen]:
+                del active[key]
+    return alerts
+
+
 def outages(hosts):
     found = []
     for name, report in hosts.items():
@@ -547,6 +584,7 @@ def tick(root, hosts, runtime, command, no_notify):
         candidate.update(pending)
         alerts += status_alerts(candidate, health, latest if parity_due else None)
         alerts += quota_alerts(candidate, records, now)
+        alerts += sign_in_alerts(candidate, observed, now)
         messages = list(alerts)
         local = now.astimezone()
         day = local.date().isoformat()
@@ -565,7 +603,7 @@ def tick(root, hosts, runtime, command, no_notify):
             if outcome == TEXT_NOT_SENT:
                 delivery["status"] = "not-sent"
                 state["last_notification"] = delivery
-                alert_state = {key: candidate[key] for key in ("health_alerts", "quota_alerts")}
+                alert_state = {key: candidate[key] for key in ("health_alerts", "quota_alerts", "signin_alerts")}
                 if alerts:
                     state["pending_alerts"] = {"messages": alerts, **alert_state}
                 else:
