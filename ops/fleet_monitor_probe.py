@@ -407,7 +407,11 @@ def local_cooldowns(item, now):
 
 
 def sign_in_need(item):
-    """Return why an enabled credential needs a new login, or None."""
+    """Return why an enabled credential needs a new login, or None.
+
+    Only credentials the quota inventory tracks reach this check: OAuth logins
+    for Claude, Codex, Kimi and Z.ai.
+    """
     if item.get("disabled") is True or item.get("status") == "disabled":
         return None
     code = obj(item.get("refresh_error")).get("code")
@@ -427,7 +431,8 @@ def collect_account(api, account, now, visited, not_before, egress, deadline=Non
     result = {"provider": provider, "account_id": tag, "label": label,
               "cooldowns": local_cooldowns(item, now), "windows": [], "grants": None,
               "attempted_at": None, "sign_in": sign_in_need(item),
-              "access_expires_at": item.get("access_token_expires_at")}
+              "access_expires_at": item.get("access_token_expires_at"),
+              "unavailable": item.get("unavailable") is True}
     if item.get("disabled") is True or item.get("status") == "disabled":
         result["status"] = "disabled"
     elif item.get("requires_sign_in") is True:

@@ -409,7 +409,8 @@ def sign_in_alerts(state, observed, now):
                 continue
             active[key] = need
             expires = probes.timestamp(row.get("access_expires_at"))
-            if expires is not None and expires > now:
+            # A rejected access token leaves routing before its expiry time.
+            if expires is not None and expires > now and not row.get("unavailable"):
                 alerts.append(f"{account_name(row)} on {place} can no longer renew its login ({need}). "
                               f"Sign in again before {display_time(row['access_expires_at'])}, when it stops serving.")
             else:

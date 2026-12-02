@@ -685,8 +685,8 @@ class MonitorTests(unittest.TestCase):
                    "item": {"id": "claude-file", "requires_sign_in": True, "access_token_expires_at": SOON,
                             "refresh_error": {"code": "refresh_token_expired"}}}
         row = probe.collect_account(None, account, NOW, (), {}, {})
-        self.assertEqual((row["status"], row["sign_in"], row["access_expires_at"]),
-                         ("sign-in-required", "refresh_token_expired", SOON))
+        self.assertEqual((row["status"], row["sign_in"], row["access_expires_at"], row["unavailable"]),
+                         ("sign-in-required", "refresh_token_expired", SOON, False))
 
     def test_sign_in_alert_texts_once_per_host_and_rearms(self):
         def needing(need, expires=SOON, tag="lockdown-tag"):
@@ -715,6 +715,14 @@ class MonitorTests(unittest.TestCase):
         alerts = monitor.sign_in_alerts(state, stopped, NOW)
         self.assertEqual(len(alerts), 1)
         self.assertIn("on Will needs a new sign-in (invalid_grant). It no longer serves requests.", alerts[0])
+
+        # A credential already out of routing is not described as still serving.
+        monitor.sign_in_alerts(state, recovered, NOW)
+        rejected = {"m5": host_report([healthy]),
+                    "will": host_report([dict(needing("unauthorized"), unavailable=True)])}
+        alerts = monitor.sign_in_alerts(state, rejected, NOW)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("needs a new sign-in (unauthorized). It no longer serves requests.", alerts[0])
 
         # A complete inventory that no longer lists the credential forgets it.
         removed = {"m5": host_report([healthy]), "will": host_report([])}
