@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-const willPinnedImage = "sha256:65113a32b31e47e651ff3baed2098179f205ad979368c84a28e67d00f5203088"
+const willPinnedImage = "sha256:47b143d131c0b3cd8906f15f23cd99b0e52de11467fedfde3395d5b35824f81f"
 
 type willWorkloadContract struct {
 	SchemaVersion int                  `json:"schema_version"`
