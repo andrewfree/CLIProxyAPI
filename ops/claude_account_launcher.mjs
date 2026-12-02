@@ -123,8 +123,8 @@ const realClock = {
   clearInterval: (timer) => clearInterval(timer),
 };
 
-// One JSON line per host transition. It holds no request bodies, URLs or keys.
-function transitionLog(file) {
+// Failover logs hold no request bodies, URLs or keys.
+function failoverLog(file) {
   return (entry) => {
     const line = `${JSON.stringify({ ts: new Date().toISOString(), pid: process.pid, ...entry })}\n`;
     fs.promises.mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
@@ -438,13 +438,14 @@ export async function startAccountProxy({ route = "account", prefix, upstream, f
     response.on("close", () => upstreamRequest.destroy());
     upstreamRequest.end(body);
   });
+  let startupHost = "primary";
   if (failoverRoute) {
     server.once("close", failoverRoute.stop);
-    await failoverRoute.start();
+    startupHost = await failoverRoute.start();
   }
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  return { server, baseURL: `http://127.0.0.1:${server.address().port}` };
+  return { server, baseURL: `http://127.0.0.1:${server.address().port}`, startupHost };
 }
 
 const unavailableMessage = "CLIProxy is unavailable for the selected Claude route.";
@@ -457,7 +458,7 @@ function retryableFailure(response, message) {
 function createFailoverRoute({ target, fallback, deliver, options }) {
   const settings = { ...failoverDefaults, ...options.settings };
   const clock = options.clock ?? realClock;
-  const log = options.log ?? transitionLog(defaultFailoverLog);
+  const log = options.log ?? failoverLog(defaultFailoverLog);
   const origins = { primary: target, fallback };
   const probe = options.probe ?? ((host) => probeHealth(origins[host], settings.probeTimeoutMs));
   const selector = createHostSelector({ clock, probe, log, settings, onRecovered: () => watch.forget("primary") });
@@ -596,6 +597,7 @@ function createFailoverRoute({ target, fallback, deliver, options }) {
     forward,
     async start() {
       if (!(await probe("primary"))) selector.markDown("startup_probe");
+      return selector.choose();
     },
     stop() {
       selector.stop();
@@ -615,20 +617,25 @@ async function main() {
   const binary = process.env.CLIPROXY_CLAUDE_BINARY;
   if (!binary) throw new Error("CLIPROXY_CLAUDE_BINARY is required.");
   const fallbackUpstream = process.env.CLIPROXY_FALLBACK_URL || undefined;
-  const { server, baseURL } = await startAccountProxy({
+  const logFile = process.env.CLIPROXY_FAILOVER_LOG || defaultFailoverLog;
+  const { server, baseURL, startupHost } = await startAccountProxy({
     route: process.env.CLIPROXY_CLAUDE_ROUTE,
     prefix: process.env.CLIPROXY_ACCOUNT_PREFIX,
     upstream: process.env.CLIPROXY_BASE_URL,
     fallbackUpstream,
     failover: fallbackUpstream ? {
       settings: connectTimeoutSetting(process.env.CLIPROXY_CONNECT_TIMEOUT_MS),
-      log: transitionLog(process.env.CLIPROXY_FAILOVER_LOG || defaultFailoverLog),
+      log: failoverLog(logFile),
     } : {},
   });
   const child = spawn(binary, process.argv.slice(2), {
     stdio: "inherit",
     env: { ...process.env, ANTHROPIC_BASE_URL: baseURL, ANTHROPIC_AUTH_TOKEN: "", CLAUDE_CODE_OAUTH_TOKEN: "" },
   });
+  if (startupHost === "fallback") {
+    const log = failoverLog(logFile.replace(/\.jsonl$/, "") + "-starts.jsonl");
+    child.once("spawn", () => log({ event: "fallback_start", child_pid: child.pid }));
+  }
 
   let state = "running";
   let escalation;

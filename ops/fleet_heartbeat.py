@@ -163,7 +163,19 @@ def report_failure(message, *, desktop=False):
 def check_heartbeat(runtime, now):
     watch_path = runtime / "heartbeat-watch.json"
     receipt_path = runtime / "heartbeat-alert.json"
-    watch = read_state(watch_path, {})
+    try:
+        watch = read_state(watch_path, {})
+        for field in ("first_seen", "checked_at", "peer_failed_at"):
+            timestamp = watch.get(field)
+            if timestamp is not None and (type(timestamp) is not int or not 0 < timestamp <= now + 60):
+                raise ValueError("Invalid heartbeat timestamp")
+        if "first_seen" in watch and watch["first_seen"] is None:
+            raise ValueError("Missing heartbeat start timestamp")
+        if "peer_failed_at" in watch and watch["peer_failed_at"] is None:
+            raise ValueError("Missing Mint failure timestamp")
+    except (ValueError, RecursionError):
+        report_failure("Fleet heartbeat watch state is invalid. Rebuilding it from the current snapshot if available.")
+        watch = {}
     observed = snapshot_epoch(runtime)
     if observed is None:
         report_failure("Fleet heartbeat cannot read a timestamp from health.json.")
@@ -202,27 +214,50 @@ def check_heartbeat(runtime, now):
 
     if awake is None:
         return 1
-    age = now - (snapshot or first_seen)
-    if now - max(snapshot or first_seen, awake) <= MAX_AGE:
-        return int(status is None)
-    if status == "fresh":
-        return 0
-
     episode = str(snapshot) if snapshot is not None else f"missing-{first_seen}"
-    key = f"cliproxy-fleet-heartbeat-{episode}"
-    receipt = read_state(receipt_path, {})
-    if receipt.get("episode") == episode:
-        if receipt.get("status") == "acknowledged":
-            return int(status is None)
-        if receipt.get("status") == "exhausted":
-            return 1
-    if receipt.get("episode") != episode or "message" not in receipt:
-        age_text = f"The last monitor snapshot is {age // 60} minutes old." if snapshot else (
-            f"No monitor snapshot has been readable for {age // 60} minutes.")
-        peer_text = " The heartbeat check could not reach or validate its Mint peer." if status is None else ""
-        message = "CLIProxy fleet monitor heartbeat is stale. " + age_text + peer_text
-        receipt = {"episode": episode, "status": "pending", "message": message, "attempts": 0}
+    try:
+        receipt = read_state(receipt_path, {})
+        receipt_status = receipt.get("status")
+        if receipt and receipt_status != "attempting":
+            if (not isinstance(receipt.get("episode"), str)
+                    or receipt_status not in ("pending", "acknowledged", "exhausted")):
+                raise ValueError("Invalid heartbeat alert")
+            if receipt_status == "pending":
+                attempts = receipt.get("attempts", MAX_TEXT_ATTEMPTS)
+                if (not isinstance(receipt.get("message"), str)
+                        or type(attempts) is not int or not 0 <= attempts <= MAX_TEXT_ATTEMPTS):
+                    raise ValueError("Invalid pending heartbeat alert")
+    except (ValueError, RecursionError):
+        # A lost receipt cannot establish how many sends were already attempted.
+        write_state(receipt_path, {"episode": episode, "status": "exhausted"})
+        report_failure("Fleet heartbeat alert state is invalid. Suppressing texts for this snapshot.", desktop=True)
+        return 1
 
+    peer_failed = status is None
+    stale = now - max(snapshot or first_seen, awake) > MAX_AGE and status != "fresh"
+    if not stale:
+        if receipt.get("status") == "pending":
+            return deliver_alert(receipt_path, receipt, peer_failed)
+        return int(peer_failed)
+    if receipt.get("episode") == episode and receipt_status != "attempting":
+        if receipt_status == "acknowledged":
+            return int(peer_failed)
+        if receipt_status == "exhausted":
+            return 1
+    else:
+        if receipt_status == "pending":
+            report_failure("A new stale snapshot superseded the pending text for the previous outage.", desktop=True)
+        age = now - (snapshot or first_seen)
+        age_text = f"The last monitor snapshot was {age // 60} minutes old." if snapshot else (
+            f"No monitor snapshot had been readable for {age // 60} minutes.")
+        peer_text = " The heartbeat check could not reach or validate its Mint peer." if peer_failed else ""
+        message = "CLIProxy fleet monitor heartbeat was detected stale. " + age_text + peer_text
+        receipt = {"episode": episode, "status": "pending", "message": message, "attempts": 0}
+    return deliver_alert(receipt_path, receipt, peer_failed)
+
+
+def deliver_alert(receipt_path, receipt, peer_failed):
+    key = f"cliproxy-fleet-heartbeat-{receipt['episode']}"
     # Older pending receipts may already have sent a text without recording how often.
     attempts = receipt.get("attempts", MAX_TEXT_ATTEMPTS)
     if type(attempts) is not int or not 0 <= attempts <= MAX_TEXT_ATTEMPTS:
@@ -254,7 +289,7 @@ def check_heartbeat(runtime, now):
         return 1
     receipt["status"] = "acknowledged"
     write_state(receipt_path, receipt)
-    return int(status is None)
+    return int(peer_failed)
 
 
 def relay(runtime):

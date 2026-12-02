@@ -508,15 +508,15 @@ across deferred readings. The cooldown alert re-arms an hour after the
 latest observed cooldown ends. Transitions in one tick share
 a text. The first tick at or after 09:00 Mac local time sends the day's
 summary. It includes quota resets, outages observed since the last summary,
-and the previous Mac-local calendar day's Claude and Codex startup routing
-decisions to the Mac. The count reads Claude startup probe failures from
-`failover.jsonl` and Codex `app-server` fallback selections from
-`codex-failover.jsonl`. Both launchers log the choice before the child starts.
-The monitor reads back from the end of each log and skips malformed rows.
-A missing log counts as zero. The count is unavailable if the log cannot be
-read or the 8 MiB scan limit is reached before the day boundary. If the Mac
-was asleep,
-the next tick catches up that day's summary. Z.ai windows are named by type
+and the previous Mac-local calendar day's Claude and Codex `app-server`
+starts on the Mac fallback. Each launcher records a start after selecting
+fallback and receiving Node's `spawn` event. This confirms the OS started
+the child process. Application readiness and upstream requests are separate.
+The monitor reads `failover-starts.jsonl` and `codex-failover-starts.jsonl`.
+Existing routing decisions do not contribute to the count. It skips malformed,
+incomplete, and oversized rows. A missing log contributes zero recorded starts.
+An unreadable log or one larger than 8 MiB is reported as unavailable. If the
+Mac was asleep, the next tick catches up that day's summary. Z.ai windows are named by type
 and length (`credits-5h`, `credits-1w`, `mcp-monthly`) using the unit codes in
 CodexBar's Z.ai plugin, so a weekly Z.ai window warns at 90%. Unknown codes keep
 an opaque name, and windows of unknown length or between a day and a week alert
@@ -616,8 +616,12 @@ read the current wake time.
 The snapshot timestamp identifies an alert episode. The relay persists each
 attempt before sending and stops after an acknowledgment or two attempts
 that could have sent a text. A failed connection before the request leaves
-the send budget available while the snapshot remains stale. Both sends use
-the same text and idempotency key. Text Me currently ignores that key, so a
+the send budget available. A pending text can still retry after a fresh
+snapshot because it describes the earlier detection. If a new outage
+supersedes a pending text, the relay reports that via Notification Center.
+A malformed delivery receipt exhausts the current snapshot's budget, and a
+later snapshot can start a fresh episode. Both sends use the same text and
+idempotency key. Text Me currently ignores that key, so a
 lost acknowledgment can still produce one duplicate. Sending requires an
 awake M5 and a reachable Text Me service.
 

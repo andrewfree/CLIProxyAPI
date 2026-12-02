@@ -75,7 +75,8 @@ function start(t, args, { fallback, action, fake = fakeCodex, sibling } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-launcher-"));
   const binary = path.join(dir, "fake codex.cjs");
   const log = path.join(dir, "runtime", "codex-failover.jsonl");
-  fs.writeFileSync(binary, fake, { mode: 0o700 });
+  const startsLog = path.join(dir, "runtime", "codex-failover-starts.jsonl");
+  if (fake !== null) fs.writeFileSync(binary, fake, { mode: 0o700 });
   let executable = launcher;
   if (sibling !== undefined) {
     executable = path.join(dir, "codex_fallback_launcher.mjs");
@@ -101,7 +102,7 @@ function start(t, args, { fallback, action, fake = fakeCodex, sibling } = {}) {
     await done;
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  return { child, ready, done, log, stderr: () => stderr };
+  return { child, ready, done, log, startsLog, stderr: () => stderr };
 }
 
 async function launch(t, args, fallback, options) {
@@ -138,6 +139,7 @@ test("healthy primary wins even when the concurrent fallback answers first", { t
   assert.deepEqual(primary.requests, [healthRequest]);
   assert.deepEqual(fallback.requests, [healthRequest]);
   assertDecision(run.log, "primary", "primary_healthy");
+  assert.equal(fs.existsSync(run.startsLog), false);
 });
 
 test("a healthy primary cancels a stalled fallback probe", { timeout: 5000 }, async (t) => {
@@ -170,6 +172,29 @@ test("connection refusal rewrites only the T3 base_url value", async (t) => {
   assert.deepEqual(run.args, args.with(3, ` ${baseURLKey} = "${fallback.url}/v1"  `));
   assert.deepEqual(fallback.requests, [healthRequest]);
   assertDecision(run.log, "fallback", "fallback_healthy");
+  const { ts, ...start } = JSON.parse(fs.readFileSync(run.startsLog, "utf8"));
+  assert.ok(Number.isFinite(Date.parse(ts)));
+  assert.deepEqual(start, { pid: run.child.pid, event: "fallback_start", child_pid: (await run.ready).pid });
+  assert.equal(fs.statSync(run.startsLog).mode & 0o777, 0o600);
+});
+
+test("a missing Codex binary leaves only the fallback decision", async (t) => {
+  const primary = await fakeHealth(t, (res) => res.writeHead(503).end());
+  const fallback = await fakeHealth(t);
+  const run = start(t, t3Args(primary.url), { fallback: fallback.url, fake: null });
+  run.child.stdin.end();
+  assert.deepEqual(await run.done, [1, null]);
+  assert.match(run.stderr(), /Unable to launch Codex\./);
+  assertDecision(run.log, "fallback", "fallback_healthy");
+  assert.equal(fs.existsSync(run.startsLog), false);
+});
+
+test("a fallback exec keeps its decision without counting as an app-server start", async (t) => {
+  const primary = await fakeHealth(t, (res) => res.writeHead(503).end());
+  const fallback = await fakeHealth(t);
+  const run = await launch(t, [...t3Args(primary.url).slice(0, -3), "exec"], fallback.url);
+  assertDecision(run.log, "fallback", "fallback_healthy", "exec");
+  assert.equal(fs.existsSync(run.startsLog), false);
 });
 
 for (const [status, body] of [[503, healthyBody], [200, '{"status":"down"}'], [200, "<html>hello</html>"]]) {

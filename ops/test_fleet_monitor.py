@@ -375,12 +375,11 @@ class MonitorTests(unittest.TestCase):
               patch.object(monitor, "notify_message", return_value=monitor.TEXT_SENT) as notify):
             root = Path(directory)
             yesterday = probe.iso(NOW - timedelta(days=1))
-            monitor.append_history(root / "failover.jsonl", [
-                {"ts": yesterday, "event": "primary_down", "reason": "startup_probe"},
+            monitor.append_history(root / "failover-starts.jsonl", [
+                {"ts": yesterday, "event": "fallback_start", "child_pid": 123},
             ])
-            monitor.append_history(root / "codex-failover.jsonl", [
-                {"ts": yesterday, "subcommand": "app-server", "selected": "fallback",
-                 "reason": "fallback_healthy"},
+            monitor.append_history(root / "codex-failover-starts.jsonl", [
+                {"ts": yesterday, "event": "fallback_start", "child_pid": 456},
             ])
 
             for tick, (offset, reading, will_state, will_egress) in enumerate((
@@ -407,7 +406,7 @@ class MonitorTests(unittest.TestCase):
             messages = [call.args[0] for call in notify.call_args_list]
             self.assertEqual(len(messages), 6)
             self.assertEqual(sum("daily summary" in message for message in messages), 1)
-            self.assertIn("Startup routing decisions to the Mac yesterday: Claude 1, Codex 1.", messages[0])
+            self.assertIn("Failover starts recorded on the Mac yesterday: Claude 1, Codex 1.", messages[0])
             self.assertIn("92% used", messages[1])
             self.assertIn("Will proxy unreachable", messages[2])
             self.assertIn("weekly capped", messages[3])
@@ -612,26 +611,28 @@ class MonitorTests(unittest.TestCase):
     def test_previous_day_failovers_counts_local_calendar_day_across_dst(self):
         with tempfile.TemporaryDirectory() as directory:
             runtime = Path(directory)
-            claude = {"event": "primary_down", "reason": "startup_probe"}
-            codex = {"subcommand": "app-server", "selected": "fallback", "reason": "fallback_healthy"}
-            monitor.append_history(runtime / "failover.jsonl", [
-                dict(claude, ts="2026-11-01T06:59:59.999Z"),
-                dict(claude, ts="2026-11-01T07:00:00.000Z"),
-                dict(claude, ts="2026-11-02T07:59:59.999Z"),
-                dict(claude, ts="2026-11-02T08:00:00.000Z"),
-                dict(claude, ts="2026-11-01T17:00:00.000Z", reason="connect_timeout"),
-                dict(claude, ts="2026-11-01T17:00:00.000Z", event="primary_up"),
+            start = {"event": "fallback_start", "child_pid": 123}
+            monitor.append_history(runtime / "failover-starts.jsonl", [
+                dict(start, ts="2026-11-01T06:59:59.999Z"),
+                dict(start, ts="2026-11-01T07:00:00.000Z"),
+                dict(start, ts="2026-11-02T07:59:59.999Z"),
+                dict(start, ts="2026-11-02T08:00:00.000Z"),
+                dict(start, ts="2026-11-01T17:00:00.000Z", event="primary_down", reason="startup_probe"),
+                dict(start, ts="2026-11-01T17:00:00.000Z", event="primary_up"),
             ])
-            monitor.append_history(runtime / "codex-failover.jsonl", [
-                dict(codex, ts="2026-11-01T08:00:00.000Z"),
-                dict(codex, ts="2026-11-01T09:00:00.000Z"),
-                dict(codex, ts="2026-11-01T10:00:00.000Z", subcommand="exec"),
-                dict(codex, ts="2026-11-01T10:00:00.000Z", selected="primary"),
-                dict(codex, ts="2026-11-01T10:00:00.000Z", reason="both_unhealthy"),
-                dict(codex, ts="invalid"),
+            log = runtime / "codex-failover-starts.jsonl"
+            monitor.append_history(log, [
+                dict(start, ts="2026-11-01T08:00:00.000Z"),
+                dict(start, ts="2026-11-01T09:00:00.000Z"),
+                dict(start, ts="2026-10-20T09:00:00.000Z"),  # Delayed, out-of-order append.
+                dict(start, ts="2026-11-01T10:00:00.000Z", child_pid=True),
+                dict(start, ts="2026-11-01T10:00:00.000Z", child_pid=0),
+                dict(start, ts="2026-11-01T10:00:00.000Z", extra="x" * monitor.START_ROW_LIMIT),
+                dict(start, ts="invalid"),
             ])
-            with (runtime / "codex-failover.jsonl").open("ab") as stream:
-                stream.write(b'[]\n' + b'[' * 2000 + b']' * 2000 + b'\n\xff\n{"ts":')
+            with log.open("ab") as stream:
+                stream.write(b'[]\n' + b'[' * 2000 + b']' * 2000 + b'\n\xff\n')
+                stream.write(json.dumps(dict(start, ts="2026-11-01T10:00:00.000Z")).encode())
             try:
                 with patch.dict(os.environ, {"TZ": "America/Los_Angeles"}):
                     system_time.tzset()
@@ -640,31 +641,36 @@ class MonitorTests(unittest.TestCase):
             finally:
                 system_time.tzset()
 
-    def test_previous_day_failovers_stops_before_old_history(self):
+    def test_previous_day_failovers_refuses_partial_counts_from_oversize_logs(self):
         with tempfile.TemporaryDirectory() as directory:
             runtime = Path(directory)
-            log = runtime / "failover.jsonl"
+            log = runtime / "failover-starts.jsonl"
             with log.open("wb") as stream:
-                stream.seek(16 * 1024 * 1024)
+                stream.seek(monitor.START_LOG_LIMIT)
                 stream.write(b"\n")
-            startup = {"event": "primary_down", "reason": "startup_probe"}
             monitor.append_history(log, [
-                dict(startup, ts="2026-11-15T12:00:00Z"),
-                dict(startup, ts="2026-11-17T12:00:00Z"),
-                dict(startup, ts="2026-11-18T12:00:00Z"),
+                {"ts": "2026-11-17T12:00:00Z", "event": "fallback_start", "child_pid": 123},
             ])
-            try:
-                with patch.dict(os.environ, {"TZ": "UTC"}):
-                    system_time.tzset()
-                    self.assertEqual(monitor.previous_day_failovers(runtime, date(2026, 11, 18)),
-                                     {"Claude": 1, "Codex": 0})
-            finally:
-                system_time.tzset()
+            self.assertEqual(monitor.previous_day_failovers(runtime, date(2026, 11, 18)),
+                             {"Claude": None, "Codex": 0})
+
+    def test_previous_day_failovers_ignores_legacy_routing_decisions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            ts = "2026-11-17T12:00:00Z"
+            monitor.append_history(runtime / "failover.jsonl", [
+                {"ts": ts, "event": "primary_down", "reason": "startup_probe"},
+            ])
+            monitor.append_history(runtime / "codex-failover.jsonl", [
+                {"ts": ts, "subcommand": "app-server", "selected": "fallback", "reason": "fallback_healthy"},
+            ])
+            self.assertEqual(monitor.previous_day_failovers(runtime, date(2026, 11, 18)),
+                             {"Claude": 0, "Codex": 0})
 
     def test_previous_day_failovers_distinguishes_missing_and_unreadable_logs(self):
         with tempfile.TemporaryDirectory() as directory:
             runtime = Path(directory)
-            (runtime / "codex-failover.jsonl").mkdir()
+            (runtime / "codex-failover-starts.jsonl").mkdir()
             self.assertEqual(monitor.previous_day_failovers(runtime, date(2026, 11, 18)),
                              {"Claude": 0, "Codex": None})
 
@@ -680,7 +686,7 @@ class MonitorTests(unittest.TestCase):
         summary = monitor.daily_message("fixture day", [], {"m5": healthy}, parity, [], failovers)
         self.assertIn("Parity: equal.", summary)
         self.assertNotIn("Mac: paused", summary)
-        self.assertIn("Startup routing decisions to the Mac yesterday: Claude 0, Codex unavailable.", summary)
+        self.assertIn("Failover starts recorded on the Mac yesterday: Claude 0, Codex unavailable.", summary)
 
     def test_short_cooldowns_share_one_episode_until_an_hour_quiet(self):
         state = {}

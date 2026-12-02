@@ -217,13 +217,22 @@ test("repeated signals are handled once and still terminate", async (t) => {
   assert.equal(isAlive(info.pid), false);
 });
 
-test("spawn failure cleans up and exits nonzero", async (t) => {
+test("spawn failure after fallback selection leaves only the routing decision", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "launcher-missing-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const r = await run(t, { binary: path.join(dir, "does-not-exist") });
+  const logFile = path.join(dir, "failover.jsonl");
+  const r = await run(t, {
+    binary: path.join(dir, "does-not-exist"),
+    env: {
+      CLIPROXY_CLAUDE_ROUTE: "shared-pool", CLIPROXY_ACCOUNT_PREFIX: null,
+      CLIPROXY_FALLBACK_URL: "http://127.0.0.1:9", CLIPROXY_FAILOVER_LOG: logFile,
+    },
+  });
   const result = await withDeadline(r.exited, 15000, "launcher exit");
   assert.deepEqual(result, { code: 1, signal: null });
   assert.match(r.stderr(), /Unable to launch Claude Code\./);
+  assert.equal(JSON.parse(fs.readFileSync(logFile, "utf8")).reason, "startup_probe");
+  assert.equal(fs.existsSync(path.join(dir, "failover-starts.jsonl")), false);
 });
 
 test("shared-pool route launches Claude without an account prefix", async (t) => {
@@ -283,4 +292,9 @@ test("with a fallback, an unhealthy primary sends Claude's first request to the 
   assert.equal(entry.event, "primary_down");
   assert.equal(entry.reason, "startup_probe");
   assert.equal((fs.statSync(logFile).mode & 0o777).toString(8), "600");
+  const startsFile = path.join(dir, "failover-starts.jsonl");
+  const { ts, ...start } = JSON.parse(fs.readFileSync(startsFile, "utf8"));
+  assert.ok(Number.isFinite(Date.parse(ts)));
+  assert.deepEqual(start, { pid: r.proc.pid, event: "fallback_start", child_pid: r.ready().pid });
+  assert.equal(fs.statSync(startsFile).mode & 0o777, 0o600);
 });

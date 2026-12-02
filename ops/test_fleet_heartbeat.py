@@ -110,6 +110,41 @@ with patch.dict(relay.__globals__, {"awake_since": lambda: now - 3600,
         self.assertEqual(self.send.call_args_list, [self.send.call_args] * 2)
         self.assertEqual(heartbeat.read_state(self.receipt, {})["status"], "acknowledged")
 
+    def test_pending_text_retries_with_the_same_content_after_recovery(self):
+        self.write_snapshot(OLD)
+        self.send.side_effect = [heartbeat.TextResult.UNKNOWN, heartbeat.TextResult.ACKNOWLEDGED]
+        self.assertEqual(heartbeat.relay(self.mac), 1)
+        first_attempt = self.send.call_args
+        self.now += heartbeat.POLL_INTERVAL
+        self.write_snapshot(self.now)
+        self.assertEqual(heartbeat.relay(self.mac), 0)
+        self.assertEqual(self.send.call_args_list, [first_attempt, first_attempt])
+        self.assertIn("was detected stale", first_attempt.args[0])
+        self.assertEqual(heartbeat.relay(self.mac), 0)
+        self.assertEqual(self.send.call_count, 2)
+
+    def test_invalid_watch_rebuilds_from_the_current_snapshot(self):
+        watch = self.mac / "heartbeat-watch.json"
+        watch.write_text('{"checked_at":"not a timestamp"}', encoding="utf-8")
+        self.write_snapshot(OLD)
+        self.assertEqual(heartbeat.relay(self.mac), 0)
+        self.send.assert_called_once()
+        self.assertEqual(heartbeat.read_state(watch, {})["checked_at"], OLD)
+
+    def test_invalid_alert_state_cannot_reset_this_snapshot_budget(self):
+        self.write_snapshot(OLD)
+        self.receipt.write_text('{"attempts":', encoding="utf-8")
+        self.assertEqual(heartbeat.relay(self.mac), 1)
+        self.assertEqual(heartbeat.relay(self.mac), 1)
+        self.send.assert_not_called()
+        self.desktop.assert_called_once()
+        self.assertEqual(heartbeat.read_state(self.receipt, {}),
+                         {"episode": str(OLD), "status": "exhausted"})
+        self.now += heartbeat.MAX_AGE + 1
+        self.write_snapshot(NOW)
+        self.assertEqual(heartbeat.relay(self.mac), 0)
+        self.send.assert_called_once()
+
     def test_legacy_attempting_receipt_does_not_suppress_a_stale_alert(self):
         heartbeat.write_state(self.receipt, {"status": "attempting"})
         self.write_snapshot(OLD)
