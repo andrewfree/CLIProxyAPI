@@ -391,6 +391,37 @@ def quota_alerts(state, records, now):
     return alerts
 
 
+def sign_in_alerts(state, observed, now):
+    """Text once per host and credential when a login can no longer renew."""
+    alerts = []
+    active = state.setdefault("signin_alerts", {})
+    for host, report in observed.items():
+        place = "Will" if host == "will" else "Mac"
+        seen = set()
+        for row in report["accounts"]:
+            key = host + ":" + row["account_id"]
+            seen.add(key)
+            need = row.get("sign_in")
+            if not need:
+                active.pop(key, None)
+                continue
+            if key in active:
+                continue
+            active[key] = need
+            expires = probes.timestamp(row.get("access_expires_at"))
+            if expires is not None and expires > now:
+                alerts.append(f"{account_name(row)} on {place} can no longer renew its login ({need}). "
+                              f"Sign in again before {display_time(row['access_expires_at'])}, when it stops serving.")
+            else:
+                alerts.append(f"{account_name(row)} on {place} needs a new sign-in ({need}). "
+                              "It no longer serves requests.")
+        # Forget credentials a complete inventory no longer lists.
+        if report.get("reachability") == "ok" and not report["quota_errors"] and not report.get("uncertain"):
+            for key in [key for key in active if key.startswith(host + ":") and key not in seen]:
+                del active[key]
+    return alerts
+
+
 def outages(hosts):
     found = []
     for name, report in hosts.items():
@@ -547,6 +578,7 @@ def tick(root, hosts, runtime, command, no_notify):
         candidate.update(pending)
         alerts += status_alerts(candidate, health, latest if parity_due else None)
         alerts += quota_alerts(candidate, records, now)
+        alerts += sign_in_alerts(candidate, observed, now)
         messages = list(alerts)
         local = now.astimezone()
         day = local.date().isoformat()
@@ -565,7 +597,7 @@ def tick(root, hosts, runtime, command, no_notify):
             if outcome == TEXT_NOT_SENT:
                 delivery["status"] = "not-sent"
                 state["last_notification"] = delivery
-                alert_state = {key: candidate[key] for key in ("health_alerts", "quota_alerts")}
+                alert_state = {key: candidate[key] for key in ("health_alerts", "quota_alerts", "signin_alerts")}
                 if alerts:
                     state["pending_alerts"] = {"messages": alerts, **alert_state}
                 else:

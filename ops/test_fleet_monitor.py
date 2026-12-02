@@ -667,6 +667,81 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(records[0]["windows"], [])
         self.assertIsNone(records[0]["source_host"])
 
+    def test_probe_reports_why_a_login_needs_signing_in(self):
+        cases = [
+            ({"requires_sign_in": True, "refresh_error": {"code": "refresh_token_expired"}}, "refresh_token_expired"),
+            ({"requires_sign_in": True}, "sign-in-required"),
+            # Deployed servers before the classifier fix leave this retrying.
+            ({"requires_sign_in": False, "refresh_error": {"code": "invalid_grant"}}, "invalid_grant"),
+            ({"refresh_error": {"code": "refresh_failed"}}, None),
+            ({"refresh_error": "unexpected shape"}, None),
+            ({"disabled": True, "requires_sign_in": True}, None),
+            ({}, None),
+        ]
+        for item, expected in cases:
+            with self.subTest(item=item):
+                self.assertEqual(probe.sign_in_need(item), expected)
+        account = {"provider": "claude", "account_id": "lockdown-tag", "index": "claude-index",
+                   "item": {"id": "claude-file", "requires_sign_in": True, "access_token_expires_at": SOON,
+                            "refresh_error": {"code": "refresh_token_expired"}}}
+        row = probe.collect_account(None, account, NOW, (), {}, {})
+        self.assertEqual((row["status"], row["sign_in"], row["access_expires_at"]),
+                         ("sign-in-required", "refresh_token_expired", SOON))
+
+    def test_sign_in_alert_texts_once_per_host_and_rearms(self):
+        def needing(need, expires=SOON, tag="lockdown-tag"):
+            return dict(sample(tag=tag, status="sign-in-required"), sign_in=need, access_expires_at=expires)
+
+        state = {}
+        healthy = dict(sample(tag="lockdown-tag"), sign_in=None)
+        observed = {"m5": host_report([healthy]), "will": host_report([needing("refresh_token_expired")])}
+        alerts = monitor.sign_in_alerts(state, observed, NOW)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("claude t3-demo on Will can no longer renew its login (refresh_token_expired)", alerts[0])
+        self.assertIn("Sign in again before", alerts[0])
+        self.assertEqual(monitor.sign_in_alerts(state, observed, NOW), [])
+
+        # An unreachable host keeps its alert state instead of re-arming.
+        outage = {"m5": host_report([healthy]), "will": host_report(state="unreachable")}
+        self.assertEqual(monitor.sign_in_alerts(state, outage, NOW), [])
+        self.assertEqual(monitor.sign_in_alerts(state, observed, NOW), [])
+
+        # A fresh login re-arms; a later failure after access expiry says it stopped serving.
+        recovered = {"m5": host_report([healthy]), "will": host_report([healthy])}
+        self.assertEqual(monitor.sign_in_alerts(state, recovered, NOW), [])
+        self.assertEqual(state["signin_alerts"], {})
+        stopped = {"m5": host_report([healthy]),
+                   "will": host_report([needing("invalid_grant", expires="2026-11-18T17:00:00+00:00")])}
+        alerts = monitor.sign_in_alerts(state, stopped, NOW)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("on Will needs a new sign-in (invalid_grant). It no longer serves requests.", alerts[0])
+
+        # A complete inventory that no longer lists the credential forgets it.
+        removed = {"m5": host_report([healthy]), "will": host_report([])}
+        monitor.sign_in_alerts(state, removed, NOW)
+        self.assertEqual(state["signin_alerts"], {})
+
+    def test_sign_in_alert_survives_a_failed_text_without_repeating(self):
+        row = dict(sample(percent=50), sign_in="refresh_token_expired", access_expires_at=SOON)
+        with (tempfile.TemporaryDirectory() as directory, patch.object(monitor, "DAILY_AT", time(23, 59, 59)),
+              patch.object(monitor, "run_host") as runs,
+              patch.object(monitor, "run_parity", return_value={"status": "equal"}),
+              patch.object(monitor, "notify_message", side_effect=[
+                  monitor.TEXT_NOT_SENT, monitor.TEXT_SENT]) as notify,
+              patch("sys.stderr")):
+            root = Path(directory)
+            for tick in range(3):
+                runs.side_effect = [host_report([dict(row, sign_in=None)]), host_report([row])]
+                with patch.object(monitor, "now_utc", return_value=NOW + timedelta(minutes=5 * tick)):
+                    monitor.tick(root, deepcopy(HOSTS), root, [], no_notify=False)
+            messages = [call.args[0] for call in notify.call_args_list]
+            self.assertEqual(len(messages), 2)
+            for message in messages:
+                self.assertEqual(message.count("can no longer renew its login"), 1)
+                self.assertIn("on Will", message)
+            state = monitor.read_json(root / "monitor-state.json", {})
+            self.assertEqual(state["signin_alerts"], {"will:test-account": "refresh_token_expired"})
+
     def test_missing_sample_does_not_rearm_threshold(self):
         state = {}
         record = sample(percent=92)
