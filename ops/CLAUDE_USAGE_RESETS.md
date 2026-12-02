@@ -119,6 +119,14 @@ monitor before a `watch`.
 
 ## Watch a limit
 
+Before starting a watch, follow
+[Pause the monitor for maintenance](FLEET.md#pause-the-monitor-for-maintenance)
+on the M5. The monitor also polls Claude usage. The maintenance hold keeps
+the heartbeat running and lets it warn when the hold expires if the monitor
+stays stopped. When the watch ends, including after a failure or cancellation,
+follow [Install or resume on the Mac](FLEET.md#install-or-resume-on-the-mac).
+Confirm the monitor publishes a new snapshot before clearing the hold.
+
 ```sh
 python3 ops/claude_usage_resets.py watch --account <email> --limit Fable --threshold 99 --notify
 ```
