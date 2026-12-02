@@ -702,15 +702,15 @@ read the current wake time.
 
 The snapshot timestamp identifies an alert episode. The relay persists each
 attempt before sending and stops after an acknowledgment or two attempts
-that could have sent a text. A failed connection before the request leaves
-the send budget available. A pending text can still retry after a fresh
-snapshot because it describes the earlier detection. If a new outage
-supersedes a pending text, the relay reports that via Notification Center.
-A malformed delivery receipt exhausts the current snapshot's budget, and a
-later snapshot can start a fresh episode. Both sends use the same text and
-idempotency key. Text Me currently ignores that key, so a
-lost acknowledgment can still produce one duplicate. Sending requires an
-awake M5 and a reachable Text Me service.
+that could have sent a text. A failed connection or a confirmed pre-send
+refusal leaves the send budget available. A pending text can still retry
+after a fresh snapshot because it describes the earlier detection. If a new
+outage supersedes a pending text, the relay reports that via Notification
+Center. A malformed receipt exhausts a stale snapshot's budget and is cleared
+for a fresh snapshot. Both sends use the same text and idempotency key.
+Text Me currently ignores that key, so a lost acknowledgment can still
+produce one duplicate. Sending requires an awake M5 and a reachable Text
+Me service.
 
 The M5 relay logs failed checks and delivery attempts to
 `~/Library/Logs/cliproxy-fleet-heartbeat.log`. It also asks macOS Notification
@@ -723,7 +723,8 @@ After live approval, run this block from the source checkout on the M5
 at the merged commit. The preflight checks the committed plist and Text Me
 before shipping. It verifies the Mint helper and shipped plist before
 replacing a loaded LaunchAgent. Immediately before bootstrap it requires a
-loaded monitor and a snapshot at most ten minutes old.
+loaded monitor and a snapshot at most ten minutes old. Clear any maintenance
+hold after confirming a fresh snapshot, or wait for it to expire before install.
 
 ```bash
 bash <<'BASH'

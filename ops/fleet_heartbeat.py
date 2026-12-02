@@ -139,9 +139,9 @@ def post_text(message, key):
             ok = result.get("ok")
             if response.status == 200 and ok is True:
                 return TextResult.ACKNOWLEDGED
-            if ok is False and (response.status == 200 or (response.status, result.get("error")) in (
+            if ok is False and (response.status, result.get("error")) in (
                     (404, "not found"), (400, "empty message"),
-                    (500, "No recipient. Run: text-me --setup"), (500, "Empty message."))):
+                    (500, "No recipient. Run: text-me --setup"), (500, "Empty message.")):
                 return TextResult.UNSENT
             # Text Me can fail while running Messages or writing the reply.
             # A generic HTTP error cannot prove the message was unsent.

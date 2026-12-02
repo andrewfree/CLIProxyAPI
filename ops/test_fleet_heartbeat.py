@@ -321,7 +321,7 @@ with patch.dict(relay.__globals__, {"awake_since": lambda: now - 3600,
             connection.getresponse.side_effect = [refused, accepted, TimeoutError, rejected_before_send, ambiguous_failure]
             self.assertIs(heartbeat.post_text("alert", "episode-key"), heartbeat.TextResult.UNSENT)
             connection.request.assert_not_called()
-            self.assertIs(heartbeat.post_text("alert", "episode-key"), heartbeat.TextResult.UNSENT)
+            self.assertIs(heartbeat.post_text("alert", "episode-key"), heartbeat.TextResult.UNKNOWN)
             self.assertIs(heartbeat.post_text("alert", "episode-key"), heartbeat.TextResult.ACKNOWLEDGED)
             self.assertIs(heartbeat.post_text("alert", "episode-key"), heartbeat.TextResult.UNKNOWN)
             self.assertIs(heartbeat.post_text("alert", "episode-key"), heartbeat.TextResult.UNSENT)
