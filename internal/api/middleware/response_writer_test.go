@@ -240,6 +240,23 @@ func TestStreamingLogMarksMiddlewareQueueDrops(t *testing.T) {
 	}
 }
 
+func TestStreamingLogIgnoresEmptyWrites(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	w := NewResponseWriterWrapper(c.Writer, &testRequestLogger{enabled: true}, &RequestInfo{})
+	w.isStreaming = true
+	w.chunkChannel = make(chan []byte)
+
+	if n, err := w.Write(nil); n != 0 || err != nil {
+		t.Fatalf("empty Write = (%d, %v), want (0, nil)", n, err)
+	}
+	if n, err := w.WriteString(""); n != 0 || err != nil {
+		t.Fatalf("empty WriteString = (%d, %v), want (0, nil)", n, err)
+	}
+	if chunks, bytes := w.streamLogDrops.Counts(); chunks != 0 || bytes != 0 {
+		t.Fatalf("drop counts = (%d, %d), want (0, 0)", chunks, bytes)
+	}
+}
+
 func TestStreamingLogFlushWithStuckQueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		recorder := httptest.NewRecorder()

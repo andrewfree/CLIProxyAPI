@@ -195,6 +195,9 @@ func (w *ResponseWriterWrapper) WriteString(data string) (int, error) {
 }
 
 func (w *ResponseWriterWrapper) queueStreamingChunk(chunk []byte) {
+	if len(chunk) == 0 {
+		return
+	}
 	if w.firstChunkTimestamp.IsZero() {
 		w.firstChunkTimestamp = time.Now()
 	}
