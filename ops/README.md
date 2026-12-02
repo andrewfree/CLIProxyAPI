@@ -319,6 +319,9 @@ Recovery is deliberately narrow:
   are repeated immediately before `docker desktop stop --force --timeout 30`
   and `docker desktop start --detach`. Recovery polls the socket for up to two
   minutes.
+- While any Docker lease is live or unreadable, the watchdog never stops Docker
+  Desktop. It starts Desktop only when `docker desktop status` reports
+  `stopped`, and container-level recovery of `cli-proxy-api` still runs.
 - Healthy engine but dead CLIProxy port: try guarded Compose repair from the
   instance root. If the activation receipt is missing or the inputs have
   changed, try starting the existing container.
@@ -416,8 +419,11 @@ Announce a controlled engine-recovery drill in the coordination notes at
 stop while holding the Mac transition lock, so no thread can acquire a lease
 between them (`mac lease acquire`, `renew` and `release` wait at most 30 seconds
 for that lock, then refuse). The block stops before touching Docker if any lease
-record exists, live, expired or of unknown owner. Never roll back to a bundle
-whose watchdog predates leases while any lease is live.
+record exists, live, expired or of unknown owner. Before rolling back to a bundle
+whose watchdog predates leases, follow FLEET.md's
+Mac rollback safety steps in [Mac ops bundle cutover](FLEET.md#mac-ops-bundle-cutover) for leases and
+the proxy's restart policy: an announced lease-free window, and no lease records
+at all.
 
 ```bash
 /usr/bin/lockf -k -t 30 "$HOME/cliproxy/ops/runtime/fleet/mac-transition.lock" /bin/zsh -s <<'EOF'

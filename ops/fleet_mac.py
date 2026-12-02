@@ -107,7 +107,10 @@ def record_policy_disabled(root, marker, disabled):
 
 
 def stdin_interactive():
-    return sys.stdin.isatty()
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except (OSError, ValueError):
+        return False
 
 
 @contextmanager
@@ -126,9 +129,6 @@ def transition_lock(root, *, blocking=True, timeout=None):
                     yield False
                     return
                 time.sleep(min(0.25, remaining))
-                if time.monotonic() >= deadline:
-                    yield False
-                    return
             else:
                 yield True
                 return
@@ -218,8 +218,6 @@ def acquire_lease(root, bundle_root, *, thread, project, purpose, why_mac, hours
         record = {"version": 1, "id": lease_id, **fields,
                   "created_at": now.isoformat(), "expires_at": expires.isoformat()}
         try:
-            if (directory / "broken" / filename).exists():
-                raise FileExistsError(filename)
             write_json(directory / filename, record, create=True)
         except FileExistsError:
             raise MacError(f"Docker lease ID {lease_id} already exists; run mac lease acquire again") from None
@@ -612,11 +610,11 @@ def pause(root, port, health, args, *, settings_path, bundle_root):
         print("Quitting Docker Desktop stops all running containers:")
         for name in containers or ["(none)"]:
             print(f"  {name}")
-    if expired_ids and not stdin_interactive():
-        # An expired lease needs a person's answer; never wait on a pipe that nobody reads.
-        raise MacError("Pause refused: an expired Docker lease needs a person to confirm. Release it with "
-                       "`mac lease release ID --thread THREAD`, or rerun mac pause in a terminal")
-    if expired_ids or (not args.yes and not already_paused):
+    if expired_ids and not already_paused and not stdin_interactive():
+        # An expired lease needs its owner or a person; never wait on a pipe that nobody reads.
+        raise MacError("Pause refused: an expired Docker lease is still recorded. Ask the thread named above "
+                       "to release it, or have a person rerun mac pause in a terminal")
+    if not already_paused and (expired_ids or not args.yes):
         prompt = ("Pause Mac fallback while Docker is down?" if containers is None else "Quit Docker Desktop?")
         try:
             answer = input(prompt + " [y/N] ")

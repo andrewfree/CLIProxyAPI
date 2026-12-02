@@ -1571,10 +1571,36 @@ class MacCommandsTest(unittest.TestCase):
                 code, output = self.invoke("pause", "--yes")
         self.assertEqual(code, 1, output)
         self.assertIn(f"Lease {lease['id']} expired at", output)
-        self.assertIn("needs a person to confirm", output)
+        self.assertIn("an expired Docker lease is still recorded", output)
+        # The refusal reaches only unattended callers, so it must not hand them a way around the owner.
+        self.assertNotIn("mac lease release", output)
         confirm.assert_not_called()
         self.assertIsNone(fleet_mac.read_marker(self.root))
         self.assertFalse(getattr(self, "desktop_stopped", False))
+
+    def test_already_paused_mac_with_an_expired_lease_pauses_again_without_a_terminal(self):
+        now = datetime(2026, 11, 22, 5, 4, tzinfo=timezone.utc)
+        with patch.object(fleet_mac, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = now - timedelta(hours=4)
+            lease = self.acquire_lease()
+            clock.now.return_value = now
+            fleet_mac.write_marker(self.root, None, [])
+            self.run.side_effect = [self.result(), self.result(code=1), self.result(code=1), self.result(code=1)]
+            with patch("builtins.input") as confirm, \
+                    patch.object(fleet_mac, "stdin_interactive", return_value=False):
+                code, output = self.invoke("pause", "--yes")
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"Lease {lease['id']} expired at", output)
+        confirm.assert_not_called()
+        self.assertIsNotNone(fleet_mac.read_marker(self.root))
+
+    def test_stdin_interactive_is_false_without_a_usable_stdin(self):
+        with patch.object(fleet_mac.sys, "stdin", None):
+            self.assertFalse(fleet_mac.stdin_interactive())
+        closed = io.StringIO()
+        closed.close()
+        with patch.object(fleet_mac.sys, "stdin", closed):
+            self.assertFalse(fleet_mac.stdin_interactive())
 
     def test_pause_refuses_to_stop_if_an_unacknowledged_expired_lease_appears(self):
         now = datetime(2026, 11, 22, 5, 4, tzinfo=timezone.utc)

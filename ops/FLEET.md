@@ -173,16 +173,6 @@ the instance root for Compose, the host's logs, and private runtime state.
    )
    ```
 
-**Docker leases before a Mac rollback.** A bundle whose watchdog predates leases
-does not honor them, and a lease check is only a snapshot. Before such a rollback,
-announce a maintenance window in the coordination notes at
-`/Users/rever/omxlapi/out/coordination/THREADS.md` that forbids new Docker leases
-until a lease-aware bundle is installed again. Immediately before the rollback,
-confirm `mac lease list` shows no leases at all, including expired leases and
-leases with an unknown owner. Keep the window open until the lease-aware bundle is
-back and `mac lease list` still works; a lease acquired inside the window is not
-protected.
-
 For a later Compose activation, run these from the instance root immediately
 before and after the approved operation. Confirm an in-flight watchdog repair
 has finished before changing Compose inputs. The watchdog keeps observing and
@@ -217,6 +207,28 @@ if launchctl print "$domain/$archive_label" >/dev/null 2>&1; then
   launchctl bootout "$domain/$archive_label"
 fi
 ```
+
+**Docker leases before a Mac rollback.** A bundle whose watchdog predates leases
+does not honor them, and a lease check is only a snapshot. Before such a rollback,
+announce a maintenance window in the coordination notes at
+`/Users/rever/omxlapi/out/coordination/THREADS.md` that forbids new Docker leases
+until a lease-aware bundle is installed again. Immediately before the rollback,
+confirm `mac lease list` shows no leases at all, including expired leases and
+leases with an unknown owner. Keep the window open until the lease-aware bundle is
+back and `mac lease list` still works; a lease acquired inside the window is not
+protected.
+
+**Restart policy before a Mac rollback.** A lease-aware pause sets `cli-proxy-api`
+to `--restart=no` and records the old policy in `mac-paused.json`. Only a
+lease-aware `mac resume` restores it; an older bundle's resume deletes the marker
+and leaves the proxy at `no`, so it stays off after every Docker Desktop restart.
+If the marker records `restart_policy`, run the lease-aware `mac resume` before the
+rollback. Otherwise, after the older bundle's resume, run
+`docker update --restart=<recorded policy> cli-proxy-api` (Compose uses `always`)
+and confirm it with
+`docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' cli-proxy-api`. A later
+lease-aware pause records the live policy as the original, so restore `always`
+before pausing again.
 
 **First cutover rollback.** Use the private `backup` from step 2. Restore the
 T3 paths, the saved watchdog plist, and the token helper. Keep the saved
@@ -476,7 +488,10 @@ access before attempting a pause.
 
 `pause` lists every running Docker Desktop container and any expired lease
 that its owner has yet to release. `--yes` skips confirmation only when no
-expired leases remain. Quitting Docker Desktop stops every container. On
+expired leases remain. Without a terminal, as from an agent or a script, `pause`
+refuses while an expired lease is recorded: its owner releases it, or a person
+runs `pause` in a terminal and confirms. An already-paused Mac with Docker down
+needs no confirmation. Quitting Docker Desktop stops every container. On
 November 21 the list also included `slk`, `staging-track` and the CodeOne wiki
 backend. The command rechecks under a lock and writes
 `ops/runtime/fleet/mac-paused.json` under the Mac instance root. It saves the
