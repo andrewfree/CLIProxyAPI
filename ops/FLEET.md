@@ -34,8 +34,9 @@ probe could not complete. An expired exception fails live parity. The parity
 report lists exception scopes with no observed difference in `unused_exceptions`.
 
 The [release manifest](fleet-release.json) pins the shared config projection
-and the observed full M5 fingerprint, last updated on November 19 for the
-OpenCode Go provider (see [Operations on November 19, 2026](#operations-on-november-19-2026)). The shared projection sets aside debug logging, NVIDIA, and
+and the observed full M5 fingerprint, last updated on December 2 for the
+OpenCode Go provider (see [Operations on November 19, 2026](#operations-on-november-19-2026))
+and the `glm-5.4` alias (see [GLM_ROUTING.md](GLM_ROUTING.md#december-1-2026-activation)). The shared projection sets aside debug logging, NVIDIA, and
 the quota plugin for scoped comparison. Since the November 18 parity cleanup NVIDIA is on
 both hosts and the quota plugin is gone, so only debug logging differs. Discovery
 and the log size cap are intentionally host-specific. Will's legacy YAML and
