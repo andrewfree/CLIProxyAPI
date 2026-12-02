@@ -208,6 +208,30 @@ if launchctl print "$domain/$archive_label" >/dev/null 2>&1; then
 fi
 ```
 
+**Docker leases before a Mac rollback.** A bundle whose watchdog predates leases
+does not honor them, and a lease check is only a snapshot. Before such a rollback,
+announce a maintenance window in the coordination notes at
+`/Users/rever/omxlapi/out/coordination/THREADS.md` that forbids new Docker leases
+until a lease-aware bundle is installed again. Immediately before the rollback,
+confirm `mac lease list` shows no leases at all, including expired leases and
+leases with an unknown owner. Keep the window open until the lease-aware bundle is
+back and `mac lease list` still works; a lease acquired inside the window is not
+protected.
+
+**Restart policy before a Mac rollback.** A lease-aware pause sets `cli-proxy-api`
+to `--restart=no` and records the old policy in `mac-paused.json`. Only a
+lease-aware `mac resume` restores it; an older bundle's resume deletes the marker
+and leaves the proxy at `no`, so it stays off after every Docker Desktop restart.
+If the marker records `restart_policy`, note its value and run the lease-aware
+`mac resume` before the rollback; pause again after the rollback if the Mac should
+stay paused. If the rollback happened while paused, the older bundle's resume has
+already deleted the marker: run
+`docker update --restart=<noted value, normally always> cli-proxy-api` after that
+resume (Compose uses `always`) and confirm it with
+`docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' cli-proxy-api`. A later
+lease-aware pause records the live policy as the original, so restore `always`
+before pausing again.
+
 **First cutover rollback.** Use the private `backup` from step 2. Restore the
 T3 paths, the saved watchdog plist, and the token helper. Keep the saved
 archive job disabled and unloaded.
@@ -240,8 +264,8 @@ launchctl bootstrap "$domain" "$installed"
 Check the loaded jobs again. The saved settings take effect for new T3
 sessions. Use this checkout-path rollback for commits from before unit 2b.
 To roll back a later bundle ship, use a previously shipped bundle-aware
-commit. Set `commit` in the shell to that full SHA, complete the archive
-disable and unload above, then run
+commit. Set `commit` in the shell to that full SHA, complete the archive,
+Docker lease and restart policy steps above, then run
 `python3 ops/fleetctl.py ship --host m5 --commit "$commit" --apply`. Ship
 refuses pre-bundle commits. Keep `commit` set to the rollback SHA.
 
@@ -434,15 +458,15 @@ running stays on the host it started with until its Codex process exits.
 
 ## Quitting Docker on the Mac
 
-Run these commands on the Mac from the CLIProxy checkout. Keep the Mac on.
+Run these commands on the Mac from the shipped CLIProxy bundle. Keep the Mac on.
 T3 and its agent sessions still run there.
 
 ```sh
-python3 ops/fleetctl.py mac status
-python3 ops/fleetctl.py mac pause
+python3 ~/cliproxy-live/ops/fleetctl.py mac status
+python3 ~/cliproxy-live/ops/fleetctl.py mac pause
 # When the Mac fallback is needed again:
-python3 ops/fleetctl.py mac resume
-python3 ops/fleetctl.py mac status
+python3 ~/cliproxy-live/ops/fleetctl.py mac resume
+python3 ~/cliproxy-live/ops/fleetctl.py mac status
 ```
 
 `pause` requires all of the following unless you pass `--force`:
@@ -457,13 +481,26 @@ python3 ops/fleetctl.py mac status
 - The shipped Mac bundle supports the pause marker in both the watchdog and
   the monitor.
 
-`pause` lists every running Docker Desktop container and asks for confirmation
-unless you pass `--yes`. Quitting Docker Desktop stops all of them. On
+Any live Docker lease blocks `pause`, including with `--force`. Ask each owner
+to release their lease. To override deliberately, pass `--break-lease ID` for
+each live lease and one `--break-reason 'why'`. The command records the reason
+and container list with the broken leases and in the pause marker. An unreadable
+lease file counts as live. If the lease directory itself is unreadable, restore
+access before attempting a pause.
+
+`pause` lists every running Docker Desktop container and any expired lease
+that its owner has yet to release. `--yes` skips confirmation only when no
+expired leases remain. Without a terminal, as from an agent or a script, `pause`
+refuses while an expired lease is recorded: its owner releases it, or a person
+runs `pause` in a terminal and confirms. An already-paused Mac with Docker down
+needs no confirmation. Quitting Docker Desktop stops every container. On
 November 21 the list also included `slk`, `staging-track` and the CodeOne wiki
-backend. The command rechecks under a lock
-and writes `ops/runtime/fleet/mac-paused.json` under the Mac instance root
-before running `docker desktop stop`. If Docker is already down, it only
-records the pause.
+backend. The command rechecks under a lock and writes
+`ops/runtime/fleet/mac-paused.json` under the Mac instance root. It saves the
+`cli-proxy-api` container's restart policy and sets it to `no` before quitting
+Desktop, so an unrelated Docker start can leave the proxy off. If Docker is
+already down, the command records the pause without starting the engine or
+changing the restart policy.
 
 While paused, `claude_cliproxy` keeps working through Will. New
 `codex_cliproxy` and Kimi lean sessions start on Will and have no working
@@ -471,10 +508,38 @@ fallback if Will is down at startup. Named-account profiles work only while
 Will is up. `claude_cliproxy_mac` and `codex_cliproxy_mac` use only the Mac
 proxy, so they do not work while paused.
 
-`resume` starts Docker Desktop if needed. Once the engine is up, it removes
-the marker and waits for the Mac proxy to become healthy. `status` shows the
-marker, whether the engine is `up`, `down` or `unknown`, and both hosts' health.
-It warns if Docker is running while the marker still exists.
+`resume` lists any live leases and requires `--yes-leases` to enable Mac recovery
+during their use windows. It starts Docker Desktop if needed, restores the saved
+restart policy and starts the proxy container, then clears the marker and waits
+for the Mac proxy to become healthy. If the container is missing, the watchdog's
+Compose recovery recreates it after the marker clears. `status` shows the marker,
+whether the restart policy is recorded as disabled, Docker engine state, leases,
+and both hosts' health.
+
+### Mac Docker-use leases
+
+Run Docker work on Will by default. Before deliberately using Mac Docker for
+a workload, acquire a lease and share its ID and expiry with the owning thread.
+Acquire records the use window. Start Docker separately if needed. If Mac
+recovery is paused and `mac status` does not say `Mac proxy restart policy:
+recorded as disabled`, run `mac proxy-off` right after starting Docker. It
+disables the restart policy and stops only `cli-proxy-api`.
+
+```sh
+python3 ~/cliproxy-live/ops/fleetctl.py mac lease acquire \
+  --thread THREAD --project PROJECT --purpose 'what will run' --why-mac 'why it needs M5'
+python3 ~/cliproxy-live/ops/fleetctl.py mac lease list
+python3 ~/cliproxy-live/ops/fleetctl.py mac lease renew ID --hours 3
+python3 ~/cliproxy-live/ops/fleetctl.py mac lease release ID --thread THREAD
+```
+
+The default is three hours and the maximum is 12 hours from acquire or renewal.
+Renew before expiry, or acquire a new lease after expiry. Keep secrets, prompts,
+and paths to request logs out of lease text. When your work finishes, release the
+lease, then run `mac pause` if `mac lease list` shows no other live lease. A lease
+protects only runs that acquired one, and it guards against a fleet pause or a
+watchdog Desktop restart. Direct Docker commands, a menu Quit, and a reboot can
+still interrupt the workload.
 
 ## Health and quota monitor
 
