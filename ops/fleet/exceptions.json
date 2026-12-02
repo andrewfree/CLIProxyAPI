@@ -8,7 +8,7 @@
     "reason": "M5 has debug logging on and Will has it off. Review logging separately.",
     "decision_ref": "Fleet design 2026-11-17 Q13",
     "date": "2026-11-18",
-    "review_by": "2026-12-02",
+    "review_by": "2026-12-16",
     "count": 1
   }
 ]
