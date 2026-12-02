@@ -35,8 +35,11 @@ and covers the Go server. Keep fork-only operational rules here.
   "Timestamps in a scheduled watch" in `ops/CLAUDE_USAGE_RESETS.md`.
 - Poll usage no faster than every 300 seconds. Shorter intervals hit HTTP 429.
   The fleet monitor also reads each Claude account about every 15 minutes,
-  so pause it before a `watch` and resume it afterwards
-  ([Install or resume on the Mac](FLEET.md#install-or-resume-on-the-mac)).
+  so [pause for maintenance](FLEET.md#pause-the-monitor-for-maintenance) before
+  a `watch`. Set a time-limited maintenance hold before unloading the monitor
+  and leave the heartbeat running. After the watch,
+  [resume the monitor](FLEET.md#install-or-resume-on-the-mac) and verify a new
+  snapshot before clearing the hold.
 - The monitor's `ops/runtime/fleet/quota-history-YYYY-MM.jsonl` is for history
   and trend questions only. Quote a row's `captured_at` time with it. A row can
   be 15 or more minutes old and has no grant IDs.

@@ -25,3 +25,5 @@ ops/claude_usage_resets.py
 ops/com.rever.cliproxy-fleet-monitor.plist
 ops/backup_log_archive.py
 ops/com.rever.cliproxy-log-backup.plist
+ops/fleet_heartbeat.py
+ops/com.rever.cliproxy-fleet-heartbeat.plist

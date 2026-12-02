@@ -26,8 +26,9 @@ JOBS = {
     "com.rever.cliproxy-log-archive": "archive_logs.py",
 }
 MONITOR = "com.rever.cliproxy-fleet-monitor"
+HEARTBEAT = "com.rever.cliproxy-fleet-heartbeat"
 # Optional jobs installed verbatim from the bundle once Andrew activates them.
-VERBATIM_JOBS = (MONITOR, "com.rever.cliproxy-log-backup")
+VERBATIM_JOBS = (MONITOR, "com.rever.cliproxy-log-backup", HEARTBEAT)
 
 
 class BundleError(Exception):

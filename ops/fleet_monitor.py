@@ -7,6 +7,7 @@ from copy import deepcopy
 from datetime import datetime, time as local_time, timedelta, timezone
 import fcntl
 import http.client
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,8 @@ PARITY_TIMEOUT = 105
 TEXT_TIMEOUT = 12
 PARITY_INTERVAL = 3600
 DAILY_AT = local_time(9)
+START_LOG_LIMIT = 8 * 1024 * 1024
+START_ROW_LIMIT = 4096
 CLAUDE_MIN_INTERVAL = 300
 CLAUDE_RATE_LIMIT_BACKOFF = 1200
 # Claude is read by elapsed time, so the first tick after the Mac sleeps reads it.
@@ -459,7 +462,45 @@ def summary_records(state, records, now):
     return displayed
 
 
-def daily_message(day, records, hosts, parity, seen_outages):
+def previous_day_failovers(runtime, day):
+    previous_day = day - timedelta(days=1)
+    start = datetime.combine(previous_day, local_time()).astimezone()
+    end = datetime.combine(day, local_time()).astimezone()
+    counts = {}
+    for provider, filename in (("Claude", "failover-starts.jsonl"), ("Codex", "codex-failover-starts.jsonl")):
+        counts[provider] = 0
+        try:
+            with (runtime / filename).open("rb") as stream:
+                data = stream.read(START_LOG_LIMIT + 1)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            counts[provider] = None
+            continue
+        # Concurrent launchers can append out of timestamp order. A partial
+        # scan cannot establish the day's total.
+        if len(data) > START_LOG_LIMIT:
+            counts[provider] = None
+            continue
+        for line in BytesIO(data):
+            if len(line) > START_ROW_LIMIT or not line.endswith(b"\n"):
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict) or row.get("event") != "fallback_start":
+                continue
+            child_pid = row.get("child_pid")
+            if type(child_pid) is not int or child_pid <= 0:
+                continue
+            at = probes.timestamp(row.get("ts"))
+            if at is not None and start <= at < end:
+                counts[provider] += 1
+    return counts
+
+
+def daily_message(day, records, hosts, parity, seen_outages, failovers):
     lines = [f"CLIProxy daily summary {day}"]
     for row in sorted(records, key=account_name):
         relevant = [window for window in row["windows"] if window["period"] in ("weekly", "monthly", "unknown")]
@@ -483,6 +524,9 @@ def daily_message(day, records, hosts, parity, seen_outages):
     else:
         lines.append(f"Parity: {parity.get('status', 'unknown')}.")
     lines.append("Outages since last summary: " + (", ".join(seen_outages) if seen_outages else "none observed") + ".")
+    totals = ", ".join(f"{name} {count if count is not None else 'unavailable'}"
+                       for name, count in failovers.items())
+    lines.append(f"Failover starts recorded on the Mac yesterday: {totals}.")
     return "\n".join(lines)
 
 
@@ -590,7 +634,8 @@ def tick(root, hosts, runtime, command, no_notify):
         day = local.date().isoformat()
         summary_due = local.time() >= DAILY_AT and day > state.get("summary_day", "")
         if summary_due:
-            messages.append(daily_message(day, daily_records, health, latest, seen_outages))
+            failovers = previous_day_failovers(runtime, local.date())
+            messages.append(daily_message(day, daily_records, health, latest, seen_outages, failovers))
             candidate["summary_day"] = day
         if not messages:
             state = candidate
