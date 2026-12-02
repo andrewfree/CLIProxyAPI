@@ -18,6 +18,8 @@ import time
 MAX_AGE = 20 * 60
 POLL_INTERVAL = 300
 MAX_TEXT_ATTEMPTS = 2
+MAX_MAINTENANCE_MINUTES = 240
+MAINTENANCE_STATE = "heartbeat-maintenance.json"
 MINT = "olerever@mint"
 MINT_SCRIPT = "/usr/bin/python3 -I -B ~/.local/lib/cliproxy-fleet-heartbeat/fleet_heartbeat.py"
 MINT_STATE = "~/.local/state/cliproxy-fleet-heartbeat"
@@ -132,10 +134,17 @@ def post_text(message, key):
         connection.request("POST", "/text", json.dumps({"text": message}),
                            {"Content-Type": "application/json", "Idempotency-Key": key})
         response = connection.getresponse()
-        if response.status == 200:
-            result = json.load(response)
-            if isinstance(result, dict) and result.get("ok") is True:
+        result = json.load(response)
+        if isinstance(result, dict):
+            ok = result.get("ok")
+            if response.status == 200 and ok is True:
                 return TextResult.ACKNOWLEDGED
+            if ok is False and (response.status == 200 or (response.status, result.get("error")) in (
+                    (404, "not found"), (400, "empty message"),
+                    (500, "No recipient. Run: text-me --setup"), (500, "Empty message."))):
+                return TextResult.UNSENT
+            # Text Me can fail while running Messages or writing the reply.
+            # A generic HTTP error cannot prove the message was unsent.
     except (*STATE_ERRORS, http.client.HTTPException):
         pass
     finally:
@@ -165,14 +174,12 @@ def check_heartbeat(runtime, now):
     receipt_path = runtime / "heartbeat-alert.json"
     try:
         watch = read_state(watch_path, {})
-        for field in ("first_seen", "checked_at", "peer_failed_at"):
-            timestamp = watch.get(field)
-            if timestamp is not None and (type(timestamp) is not int or not 0 < timestamp <= now + 60):
+        for field in ("first_seen", "checked_at", "peer_failed_at", "wake_failed_at"):
+            if field not in watch or (field == "checked_at" and watch[field] is None):
+                continue
+            timestamp = watch[field]
+            if type(timestamp) is not int or not 0 < timestamp <= now + 60:
                 raise ValueError("Invalid heartbeat timestamp")
-        if "first_seen" in watch and watch["first_seen"] is None:
-            raise ValueError("Missing heartbeat start timestamp")
-        if "peer_failed_at" in watch and watch["peer_failed_at"] is None:
-            raise ValueError("Missing Mint failure timestamp")
     except (ValueError, RecursionError):
         report_failure("Fleet heartbeat watch state is invalid. Rebuilding it from the current snapshot if available.")
         watch = {}
@@ -190,8 +197,15 @@ def check_heartbeat(runtime, now):
         if not 0 < awake <= now:
             raise ValueError("Invalid Mac wake time")
     except SSH_ERRORS:
-        report_failure("Fleet heartbeat cannot read Mac wake time. Holding alerts until it can verify wake time.")
         awake = None
+        wake_failed_at = watch.setdefault("wake_failed_at", now)
+        warn = now - wake_failed_at > MAX_AGE and not watch.get("wake_warned")
+        if report_failure("Fleet heartbeat cannot read Mac wake time. Holding texts until wake time is verified.",
+                          desktop=warn):
+            watch["wake_warned"] = True
+    else:
+        watch.pop("wake_failed_at", None)
+        watch.pop("wake_warned", None)
 
     watch.update(checked_at=snapshot, awake_since=awake, polled_at=now)
     try:
@@ -218,19 +232,23 @@ def check_heartbeat(runtime, now):
     try:
         receipt = read_state(receipt_path, {})
         receipt_status = receipt.get("status")
-        if receipt and receipt_status != "attempting":
+        if receipt:
             if (not isinstance(receipt.get("episode"), str)
                     or receipt_status not in ("pending", "acknowledged", "exhausted")):
                 raise ValueError("Invalid heartbeat alert")
             if receipt_status == "pending":
-                attempts = receipt.get("attempts", MAX_TEXT_ATTEMPTS)
+                attempts = receipt.get("attempts")
                 if (not isinstance(receipt.get("message"), str)
                         or type(attempts) is not int or not 0 <= attempts <= MAX_TEXT_ATTEMPTS):
                     raise ValueError("Invalid pending heartbeat alert")
     except (ValueError, RecursionError):
-        # A lost receipt cannot establish how many sends were already attempted.
-        write_state(receipt_path, {"episode": episode, "status": "exhausted"})
-        report_failure("Fleet heartbeat alert state is invalid. Suppressing texts for this snapshot.", desktop=True)
+        if snapshot is not None and 0 <= now - snapshot <= MAX_AGE:
+            write_state(receipt_path, {})
+            report_failure("Fleet heartbeat cleared an invalid alert receipt while the snapshot was fresh.", desktop=True)
+        else:
+            # This snapshot could already have used the entire send budget.
+            write_state(receipt_path, {"episode": episode, "status": "exhausted"})
+            report_failure("Fleet heartbeat alert state is invalid. Suppressing texts for this snapshot.", desktop=True)
         return 1
 
     peer_failed = status is None
@@ -239,7 +257,7 @@ def check_heartbeat(runtime, now):
         if receipt.get("status") == "pending":
             return deliver_alert(receipt_path, receipt, peer_failed)
         return int(peer_failed)
-    if receipt.get("episode") == episode and receipt_status != "attempting":
+    if receipt.get("episode") == episode:
         if receipt_status == "acknowledged":
             return int(peer_failed)
         if receipt_status == "exhausted":
@@ -258,10 +276,7 @@ def check_heartbeat(runtime, now):
 
 def deliver_alert(receipt_path, receipt, peer_failed):
     key = f"cliproxy-fleet-heartbeat-{receipt['episode']}"
-    # Older pending receipts may already have sent a text without recording how often.
-    attempts = receipt.get("attempts", MAX_TEXT_ATTEMPTS)
-    if type(attempts) is not int or not 0 <= attempts <= MAX_TEXT_ATTEMPTS:
-        raise ValueError("Invalid heartbeat delivery attempt count")
+    attempts = receipt["attempts"]
     if attempts == MAX_TEXT_ATTEMPTS:
         receipt["status"] = "exhausted"
         write_state(receipt_path, receipt)
@@ -275,7 +290,7 @@ def deliver_alert(receipt_path, receipt, peer_failed):
     if result is not TextResult.ACKNOWLEDGED:
         if result is TextResult.UNSENT:
             receipt["attempts"] = attempts
-            message = "Fleet heartbeat could not connect to Text Me. The relay will retry."
+            message = "Fleet heartbeat confirmed Text Me did not send. The relay will retry."
         elif receipt["attempts"] == MAX_TEXT_ATTEMPTS:
             receipt["status"] = "exhausted"
             message = "Fleet heartbeat has no Text Me acknowledgment. The relay will stop retrying this episode."
@@ -292,7 +307,7 @@ def deliver_alert(receipt_path, receipt, peer_failed):
     return int(peer_failed)
 
 
-def relay(runtime):
+def relay(runtime, *, maintenance_minutes=None):
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
     with os.fdopen(os.open(runtime / "heartbeat-alert.lock", os.O_CREAT | os.O_WRONLY, 0o600), "w") as lock:
         try:
@@ -300,18 +315,49 @@ def relay(runtime):
         except BlockingIOError:
             report_failure("Fleet heartbeat relay is already running.")
             return 1
-        return check_heartbeat(runtime, int(time.time()))
+        now = int(time.time())
+        marker = runtime / MAINTENANCE_STATE
+        if maintenance_minutes is not None:
+            if maintenance_minutes:
+                until = now + maintenance_minutes * 60
+                write_state(marker, {"started_at": now, "until": until})
+                print("Fleet heartbeat maintenance expires at Unix time", until)
+            else:
+                snapshot = snapshot_epoch(runtime)
+                if snapshot is None or not 0 <= now - snapshot <= MAX_AGE // 2:
+                    report_failure("Cannot clear heartbeat maintenance without a fresh monitor snapshot.")
+                    return 1
+                write_state(marker, {})
+            return 0
+        try:
+            maintenance = read_state(marker, {})
+            if maintenance:
+                started, until = maintenance["started_at"], maintenance["until"]
+                if (type(started) is not int or type(until) is not int
+                        or not 0 < until - started <= MAX_MAINTENANCE_MINUTES * 60):
+                    raise ValueError("Invalid maintenance deadline")
+                if started <= now < until:
+                    return 0
+        except (*STATE_ERRORS, KeyError):
+            report_failure("Fleet heartbeat ignored an unreadable or invalid maintenance deadline.")
+        return check_heartbeat(runtime, now)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("watch", "sync", "relay"))
+    parser.add_argument("mode", choices=("watch", "sync", "relay", "maintenance"))
     parser.add_argument("--state", type=Path, default=Path(MINT_STATE).expanduser())
     parser.add_argument("--runtime", type=Path, default=Path("~/cliproxy/ops/runtime/fleet").expanduser())
+    parser.add_argument("--minutes", type=int, help="Maintenance minutes, or 0 to clear after recovery.")
     args = parser.parse_args(argv)
+    if args.mode == "maintenance":
+        if args.minutes is None or not 0 <= args.minutes <= MAX_MAINTENANCE_MINUTES:
+            parser.error(f"maintenance needs --minutes between 0 and {MAX_MAINTENANCE_MINUTES}")
+    elif args.minutes is not None:
+        parser.error("--minutes is only valid for maintenance")
     try:
-        if args.mode == "relay":
-            return relay(args.runtime)
+        if args.mode in ("relay", "maintenance"):
+            return relay(args.runtime, maintenance_minutes=args.minutes)
         sample = None
         if args.mode == "sync":
             value = sys.stdin.readline(32).strip()

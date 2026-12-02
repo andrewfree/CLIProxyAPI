@@ -145,11 +145,38 @@ with patch.dict(relay.__globals__, {"awake_since": lambda: now - 3600,
         self.assertEqual(heartbeat.relay(self.mac), 0)
         self.send.assert_called_once()
 
-    def test_legacy_attempting_receipt_does_not_suppress_a_stale_alert(self):
+    def test_legacy_attempting_receipt_cannot_reset_a_stale_snapshot_budget(self):
         heartbeat.write_state(self.receipt, {"status": "attempting"})
         self.write_snapshot(OLD)
+        self.assertEqual(heartbeat.relay(self.mac), 1)
+        self.send.assert_not_called()
+
+    def test_invalid_receipt_while_healthy_keeps_a_future_outage_alert_eligible(self):
+        self.write_snapshot(NOW)
+        self.receipt.write_text('{"attempts":', encoding="utf-8")
+        self.assertEqual(heartbeat.relay(self.mac), 1)
+        self.send.assert_not_called()
+        self.now += heartbeat.MAX_AGE + 1
         self.assertEqual(heartbeat.relay(self.mac), 0)
         self.send.assert_called_once()
+
+    def test_sustained_wake_time_failure_warns_once_and_rearms(self):
+        self.write_snapshot(OLD)
+        self.read_awake.side_effect = ValueError("missing")
+        self.assertEqual(heartbeat.relay(self.mac), 1)
+        self.now += heartbeat.MAX_AGE + 1
+        self.assertEqual(heartbeat.relay(self.mac), 1)
+        self.assertEqual(heartbeat.relay(self.mac), 1)
+        self.send.assert_not_called()
+        self.desktop.assert_called_once()
+        self.write_snapshot(self.now)
+        self.read_awake.side_effect = lambda: self.awake
+        self.assertEqual(heartbeat.relay(self.mac), 0)
+        self.read_awake.side_effect = ValueError("missing")
+        self.assertEqual(heartbeat.relay(self.mac), 1)
+        self.now += heartbeat.MAX_AGE + 1
+        self.assertEqual(heartbeat.relay(self.mac), 1)
+        self.assertEqual(self.desktop.call_count, 2)
 
     def test_lost_text_acknowledgment_stops_after_two_attempts(self):
         self.write_snapshot(OLD)
@@ -240,6 +267,37 @@ with patch.dict(relay.__globals__, {"awake_since": lambda: now - 3600,
         self.assertIn("could not reach or validate its Mint peer", self.send.call_args.args[0])
         self.assertIn("JSONDecodeError", sys.stderr.getvalue())
 
+    def test_maintenance_expiry_rearms_without_operator_or_process(self):
+        self.write_snapshot(OLD)
+        with patch.object(sys, "stdout", new=StringIO()):
+            self.assertEqual(heartbeat.main(["maintenance", "--runtime", str(self.mac), "--minutes", "30"]), 0)
+        self.assertEqual(heartbeat.relay(self.mac), 0)
+        self.send.assert_not_called()
+        self.exchange.assert_not_called()
+        self.now += 30 * 60
+        self.assertEqual(heartbeat.relay(self.mac), 0)
+        self.send.assert_called_once()
+
+    def test_maintenance_clear_needs_a_fresh_snapshot(self):
+        self.write_snapshot(OLD)
+        with patch.object(sys, "stdout", new=StringIO()):
+            self.assertEqual(heartbeat.relay(self.mac, maintenance_minutes=30), 0)
+        self.assertEqual(heartbeat.relay(self.mac, maintenance_minutes=0), 1)
+        self.assertEqual(heartbeat.relay(self.mac), 0)
+        self.send.assert_not_called()
+        self.write_snapshot(self.now)
+        self.assertEqual(heartbeat.relay(self.mac, maintenance_minutes=0), 0)
+        self.now += heartbeat.MAX_AGE + 1
+        self.assertEqual(heartbeat.relay(self.mac), 0)
+        self.send.assert_called_once()
+
+    def test_invalid_maintenance_receipt_does_not_suppress_alert(self):
+        self.write_snapshot(OLD)
+        heartbeat.write_state(self.mac / heartbeat.MAINTENANCE_STATE,
+                              {"started_at": NOW, "until": NOW + (heartbeat.MAX_MAINTENANCE_MINUTES + 1) * 60})
+        self.assertEqual(heartbeat.relay(self.mac), 0)
+        self.send.assert_called_once()
+
     def test_missing_snapshot_ages_from_first_observation(self):
         self.assertEqual(heartbeat.relay(self.mac), 0)
         self.send.assert_not_called()
@@ -255,12 +313,18 @@ with patch.dict(relay.__globals__, {"awake_since": lambda: now - 3600,
             accepted.status = 200
             refused = BytesIO(b'{"ok":false}')
             refused.status = 200
-            connection.connect.side_effect = [ConnectionRefusedError, None, None, None]
-            connection.getresponse.side_effect = [refused, accepted, TimeoutError]
+            connection.connect.side_effect = [ConnectionRefusedError] + [None] * 5
+            rejected_before_send = BytesIO(b'{"ok":false,"error":"not found"}')
+            rejected_before_send.status = 404
+            ambiguous_failure = BytesIO(b'{"ok":false,"error":"Messages returned an error"}')
+            ambiguous_failure.status = 500
+            connection.getresponse.side_effect = [refused, accepted, TimeoutError, rejected_before_send, ambiguous_failure]
             self.assertIs(heartbeat.post_text("alert", "episode-key"), heartbeat.TextResult.UNSENT)
             connection.request.assert_not_called()
-            self.assertIs(heartbeat.post_text("alert", "episode-key"), heartbeat.TextResult.UNKNOWN)
+            self.assertIs(heartbeat.post_text("alert", "episode-key"), heartbeat.TextResult.UNSENT)
             self.assertIs(heartbeat.post_text("alert", "episode-key"), heartbeat.TextResult.ACKNOWLEDGED)
+            self.assertIs(heartbeat.post_text("alert", "episode-key"), heartbeat.TextResult.UNKNOWN)
+            self.assertIs(heartbeat.post_text("alert", "episode-key"), heartbeat.TextResult.UNSENT)
             self.assertIs(heartbeat.post_text("alert", "episode-key"), heartbeat.TextResult.UNKNOWN)
             connection.request.assert_called_with(
                 "POST", "/text", '{"text": "alert"}',
