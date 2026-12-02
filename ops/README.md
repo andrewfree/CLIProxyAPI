@@ -531,7 +531,7 @@ The durable archive is:
 /Volumes/Storage/backups/llm-logs/cliproxy/m5/live/
 ```
 
-Andrew chose Storage on November 25, 2026. It is an APFS volume on a 4 TB external USB disk, which supports the hard links the archive needs. It shares that disk's space with the T9 volume: on November 25 the container had 348 GB unallocated before the Innie copy, about 126 GB after it. The archive previously grew 18 to 41 GB a day on Innie. Pruning Mac copies frees space on the Mac and leaves the Storage archive intact. Check `diskutil info /Volumes/Storage` (Container Free Space); `df` overstates the free space on a shared container. From November 18 to 25 the archive was on Innie (`/Volumes/Innie/backups/llm-logs/cliproxy/m5/live/`). Its copies are moved to Storage and verified with `shasum -a 256 --strict -c SHA256SUMS` before the Storage job is installed and before Innie is cleaned up. Until November 18 the archive was `/Users/rever/Volumes/TheCloud/backups/llm-logs/cliproxy/m5/live/`. That NAS share filled up (0 bytes free), so no log was archived or pruned and the Mac data volume fell to about 6 GiB free. Logs archived before that date stay on TheCloud. To switch destinations, update in one PR the two archive variables in `ops/com.rever.cliproxy-log-archive.plist` and `ops/test_launchd_plist.py`, the defaults in `ops/archive_logs.py`, and `mount=` in the repair procedure below, then follow the installation steps below. Copy the old archive with its `SHA256SUMS` before installing the new plist, and never copy `SHA256SUMS` over again once the new job runs: that would drop the lines it appended.
+Andrew chose Storage on November 25, 2026. It is an APFS volume on a 4 TB external USB disk, which supports the hard links the archive needs. It shares that disk's space with the T9 volume: on November 25 the container had 348 GB unallocated before the Innie copy, about 126 GB after it. The archive previously grew 18 to 41 GB a day on Innie. The Storage archive continues to grow as it receives logs. Pruning Mac copies frees space on the Mac, so track Storage capacity separately. Check `diskutil info /Volumes/Storage` (Container Free Space); `df` overstates the free space on a shared container. From November 18 to 25 the archive was on Innie (`/Volumes/Innie/backups/llm-logs/cliproxy/m5/live/`). Its copies are moved to Storage and verified with `shasum -a 256 --strict -c SHA256SUMS` before the Storage job is installed and before Innie is cleaned up. Until November 18 the archive was `/Users/rever/Volumes/TheCloud/backups/llm-logs/cliproxy/m5/live/`. That NAS share filled up (0 bytes free), so no log was archived or pruned and the Mac data volume fell to about 6 GiB free. Logs archived before that date stay on TheCloud. To switch destinations, update in one PR the two archive variables in `ops/com.rever.cliproxy-log-archive.plist` and `ops/test_launchd_plist.py`, the defaults in `ops/archive_logs.py`, and `mount=` in the repair procedure below, then follow the installation steps below. Copy the old archive with its `SHA256SUMS` before installing the new plist, and never copy `SHA256SUMS` over again once the new job runs: that would drop the lines it appended.
 
 Closed logs are grouped by UTC modification date under `requests/YYYY/MM/DD/`.
 Each new copy is SHA-256 verified and recorded in the append-only `SHA256SUMS`
@@ -604,11 +604,12 @@ are reported in `ops/runtime/archive.log`.
 
 `com.rever.cliproxy-log-backup` runs `ops/backup_log_archive.py` daily at 04:30. It keeps a second, encrypted copy of the archive on Innie at `/Volumes/Innie/backups/llm-logs-encrypted/cliproxy/m5/`. Andrew chose this on November 25, 2026: a copy for recovery on Innie, encrypted, kept forever. Will's OpenObserve provides redacted search separately.
 
-The separate M5 OpenObserve sweeper still needs its first restore drill. The
-first live batch keeps Mac copies while the batch is archived and restored
-from Will. Before enabling retirement, coordinate it with the Storage job so
-that it cannot bypass the two-copy rule or remove a file the sweeper is still
-verifying.
+The separate M5 OpenObserve sweeper still needs its first restore drill.
+With approval, put the Storage job in archive-only mode for the entire
+first batch and Will restore drill, then restore its scheduled prune mode.
+Keep the sweeper archive-only. The Storage job owns source retirement under
+the two-copy rule. Before ongoing sweeper use, verify it can complete ingest
+without relying on Mac files already eligible for Storage pruning.
 
 - **One part per finished UTC day.** The job reads `SHA256SUMS`, skips the current and previous UTC day because the archiver may still add to them, and packs each older day's files that no committed part holds yet. It tars, compresses with zstd and encrypts with age to the public recipient in the plist. Later arrivals for a day go into the next part.
 - **Checked while packing.** Each file's SHA-256 must match its manifest record, and the file must not change while it is read. Otherwise that day's part is not committed and is logged as a failure. Later days still run, and the run exits 1 at the end.
