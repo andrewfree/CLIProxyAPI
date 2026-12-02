@@ -222,10 +222,12 @@ protected.
 to `--restart=no` and records the old policy in `mac-paused.json`. Only a
 lease-aware `mac resume` restores it; an older bundle's resume deletes the marker
 and leaves the proxy at `no`, so it stays off after every Docker Desktop restart.
-If the marker records `restart_policy`, run the lease-aware `mac resume` before the
-rollback. Otherwise, after the older bundle's resume, run
-`docker update --restart=<recorded policy> cli-proxy-api` (Compose uses `always`)
-and confirm it with
+If the marker records `restart_policy`, note its value and run the lease-aware
+`mac resume` before the rollback; pause again after the rollback if the Mac should
+stay paused. If the rollback happened while paused, the older bundle's resume has
+already deleted the marker: run
+`docker update --restart=<noted value, normally always> cli-proxy-api` after that
+resume (Compose uses `always`) and confirm it with
 `docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' cli-proxy-api`. A later
 lease-aware pause records the live policy as the original, so restore `always`
 before pausing again.
@@ -262,8 +264,8 @@ launchctl bootstrap "$domain" "$installed"
 Check the loaded jobs again. The saved settings take effect for new T3
 sessions. Use this checkout-path rollback for commits from before unit 2b.
 To roll back a later bundle ship, use a previously shipped bundle-aware
-commit. Set `commit` in the shell to that full SHA, complete the archive
-disable and unload above, then run
+commit. Set `commit` in the shell to that full SHA, complete the archive,
+Docker lease and restart policy steps above, then run
 `python3 ops/fleetctl.py ship --host m5 --commit "$commit" --apply`. Ship
 refuses pre-bundle commits. Keep `commit` set to the rollback SHA.
 

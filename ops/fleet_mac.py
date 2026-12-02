@@ -618,12 +618,15 @@ def pause(root, port, health, args, *, settings_path, bundle_root):
         prompt = ("Pause Mac fallback while Docker is down?" if containers is None else "Quit Docker Desktop?")
         try:
             answer = input(prompt + " [y/N] ")
-        except EOFError:
+        except (EOFError, RuntimeError):  # RuntimeError: stdin is closed
             answer = ""
         if answer.strip().lower() not in ("y", "yes"):
             print("Pause cancelled.")
             return 1
 
+    # The prompt and the expired-lease refusal were skipped for an already-paused Mac,
+    # so that state must still hold under the lock.
+    preflight_paused = already_paused
     with transition_lock(root):
         state = engine_state()
         if state == ENGINE_UNKNOWN:
@@ -631,6 +634,8 @@ def pause(root, port, health, args, *, settings_path, bundle_root):
         running = state == ENGINE_UP
         marker = read_marker(root) or {}
         already_paused = not running and marker and not args.break_lease
+        if preflight_paused and not already_paused:
+            raise MacError("Pause state changed during preflight. Run mac pause again")
         if not already_paused:
             if running and containers is None:
                 raise MacError("Docker engine started during preflight. Run mac pause again to review its containers")

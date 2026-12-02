@@ -1591,8 +1591,43 @@ class MacCommandsTest(unittest.TestCase):
                 code, output = self.invoke("pause", "--yes")
         self.assertEqual(code, 0, output)
         self.assertIn(f"Lease {lease['id']} expired at", output)
+        self.assertIn("Mac is already paused", output)
         confirm.assert_not_called()
         self.assertIsNotNone(fleet_mac.read_marker(self.root))
+
+    def test_pause_refuses_when_the_pause_marker_disappears_during_preflight(self):
+        now = datetime(2026, 11, 22, 5, 4, tzinfo=timezone.utc)
+
+        def runner(argv, **kwargs):
+            if argv[:1] == ["ps"]:
+                return self.result()
+            with fleet_mac.transition_lock(self.root, blocking=False) as acquired:
+                pass
+            if not acquired:  # the engine check under the transition lock
+                fleet_mac.marker_path(self.root).unlink(missing_ok=True)
+            return self.result(code=1)
+
+        with patch.object(fleet_mac, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = now - timedelta(hours=4)
+            self.acquire_lease()
+            clock.now.return_value = now
+            fleet_mac.write_marker(self.root, None, [])
+            self.run.side_effect = runner
+            with patch("builtins.input") as confirm, \
+                    patch.object(fleet_mac, "stdin_interactive", return_value=False):
+                code, output = self.invoke("pause", "--yes")
+        self.assertEqual(code, 1, output)
+        self.assertIn("Pause state changed during preflight", output)
+        confirm.assert_not_called()
+        self.assertIsNone(fleet_mac.read_marker(self.root))
+
+    def test_pause_prompt_with_a_closed_stdin_cancels(self):
+        self.run.side_effect = [self.result(), self.result(code=1), self.result(code=1), self.result()]
+        with patch("builtins.input", side_effect=RuntimeError("input(): lost sys.stdin")):
+            code, output = self.invoke("pause")
+        self.assertEqual(code, 1, output)
+        self.assertIn("Pause cancelled.", output)
+        self.assertIsNone(fleet_mac.read_marker(self.root))
 
     def test_stdin_interactive_is_false_without_a_usable_stdin(self):
         with patch.object(fleet_mac.sys, "stdin", None):

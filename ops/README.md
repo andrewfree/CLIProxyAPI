@@ -420,10 +420,8 @@ stop while holding the Mac transition lock, so no thread can acquire a lease
 between them (`mac lease acquire`, `renew` and `release` wait at most 30 seconds
 for that lock, then refuse). The block stops before touching Docker if any lease
 record exists, live, expired or of unknown owner. Before rolling back to a bundle
-whose watchdog predates leases, follow FLEET.md's
-Mac rollback safety steps in [Mac ops bundle cutover](FLEET.md#mac-ops-bundle-cutover) for leases and
-the proxy's restart policy: an announced lease-free window, and no lease records
-at all.
+whose watchdog predates leases, follow the lease and restart policy steps under
+Mac rollback safety in [Mac ops bundle cutover](FLEET.md#mac-ops-bundle-cutover).
 
 ```bash
 /usr/bin/lockf -k -t 30 "$HOME/cliproxy/ops/runtime/fleet/mac-transition.lock" /bin/zsh -s <<'EOF'
