@@ -2,7 +2,7 @@
 
 Since November 19, 2026, both proxies, Will (primary) and the M5 Mac (`http://127.0.0.1:8317`), serve GLM-5.3 and GLM-5.3-Flash from Andrew's [OpenCode Go](https://opencode.ai/v2/docs/console/go) subscription as an OpenAI-compatible upstream. Go is a $10/month plan for the Console workspace `Default`. Its GLM-5.3 monthly allowance is $500 of list-price usage through November 22, 2026, and lower afterwards ([usage limits](https://opencode.ai/docs/console/go/#usage-limits)).
 
-The provider is separate from `zai-coding-plan` ([GLM_ROUTING.md](GLM_ROUTING.md)). Both serve GLM-5.3, so Go uses its own aliases and never answers the existing `glm-5.3`, `glm-5p3` or `glm-5.2` client IDs.
+The provider is separate from `zai-coding-plan` ([GLM_ROUTING.md](GLM_ROUTING.md)). Both serve GLM-5.3, so Go uses its own aliases and never answers the existing Z.ai client IDs (`glm-5.3`, `glm-5p3`, `glm-5.3-flash`, `glm-5p3-flash`, `glm-5.2` and, since December 1, `glm-5.4`). The upstream name `glm-5.3-flash` in the Go entry is not exposed as a client ID.
 
 ## Use it
 
@@ -11,7 +11,7 @@ The provider is separate from `zai-coding-plan` ([GLM_ROUTING.md](GLM_ROUTING.md
 | `opencode-go-glm-5.3` | `glm-5.3` | Chat and Responses on the Mac, chat on Will |
 | `opencode-go-glm-5.3-flash` | `glm-5.3-flash` | Chat on the Mac, Responses on Will |
 
-In T3, select **CLIProxy pool · W** (`codex_cliproxy`, Will) or **CLIProxy pool · M** (`codex_cliproxy_mac`, the Mac) and one of these model IDs. T3 caches the catalog until its next provider health refresh.
+In T3, select **CLIProxy pool · W** (`codex_cliproxy`, Will first with Mac fallback at session start) or **Advanced · CLIProxy pool · M (Mac only)** (`codex_cliproxy_mac`) and one of these model IDs. T3 caches the catalog until its next provider health refresh.
 
 A Go response carries `usage.opencode.billing_source`. A value of `go` with `usage.cost` 0 means the request drew from the Go allowance and not from the Console balance. A different `billing_source`, or a nonzero `usage.cost`, means Console credits are being spent. The Go page in OpenCode Console shows the 5-hour, weekly and monthly usage. Go's docs set the 5-hour limit at 20% and the weekly limit at 50% of the monthly allowance. Both proxies and the OpenCode CLI share one key and one allowance, so T3 fan-out can reach the 5-hour limit quickly.
 
@@ -108,4 +108,4 @@ Andrew's Backlog task TASK-168, due February 10, 2027, tracks the renewal before
 
 ## Roll back
 
-On the Mac, fetch `GET /v8/management/config/api-keys/openai-compatibility` with its ETag, remove only the `opencode-go` entry, and `PUT` the list back with that ETag as `If-Match`, after confirming the host and container copies match. Treat both bodies as secrets ([above](#handle-the-management-api-bodies-as-secrets)). On Will, remove only the `opencode-go` entry from `openai-compatibility`, in place. The pre-change copies are in `ops/runtime/opencode-go-20261119/config.yaml.before` on each host. They predate any later edit, so do not restore a whole file over newer changes. Restore the previous `config_fingerprint` pins in `ops/fleet-release.json` in the same change, then ship the bundle to the Mac as above, or the monitor reports pin drift. To stop the spending as well, cancel Go from **Manage subscription** on the Go page in OpenCode Console and revoke the key under **Account → Personal API keys**.
+On the Mac, fetch `GET /v8/management/config/api-keys/openai-compatibility` with its ETag, remove only the `opencode-go` entry, and `PUT` the list back with that ETag as `If-Match`, after confirming the host and container copies match. Treat both bodies as secrets ([above](#handle-the-management-api-bodies-as-secrets)). On Will, remove only the `opencode-go` entry from `openai-compatibility`, in place. The pre-change copies are in `ops/runtime/opencode-go-20261119/config.yaml.before` on each host. They predate any later edit, so do not restore a whole file over newer changes. After removing the entry on both hosts, re-pin `config_fingerprint` in `ops/fleet-release.json` to the values `fleetctl parity` and `fleetctl fingerprint --host m5` report for the new loaded config. Do not restore the pins from before November 19, which also predate the December 1 `glm-5.4` alias. Then ship the bundle to the Mac as above, or the monitor reports pin drift. To stop the spending as well, cancel Go from **Manage subscription** on the Go page in OpenCode Console and revoke the key under **Account → Personal API keys**.
