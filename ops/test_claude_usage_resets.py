@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from typing import Any
 from unittest import mock
 
@@ -77,6 +78,268 @@ class SummarizeUsageTest(unittest.TestCase):
     def test_grants_are_listed(self):
         grants = resets.summarize_usage(usage_body())["resets"]["grants"]
         self.assertEqual([g["id"] for g in grants], ["full-reset-2611", "launch-2610-fable"])
+
+
+def credential(failures: Any = None, cooldowns: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """A trimmed v8 /credentials entry for one Claude account."""
+    entry: dict[str, Any] = {"provider": "claude", "email": EMAIL, "status": "active",
+                             "cooldowns": cooldowns or []}
+    if failures is not None:
+        entry["model_failures"] = failures
+    return entry
+
+
+FABLE_529 = {"claude-fable-5-2": {"http_status": 529, "type": "overloaded_error",
+                                  "at": "2026-11-25T04:52:27.123456789Z"}}
+
+
+class ProxyViewTest(unittest.TestCase):
+    NOW = resets.datetime.datetime(2026, 11, 25, 5, 0, tzinfo=resets.datetime.timezone.utc)
+
+    def test_failures_are_newest_first(self):
+        view = resets.proxy_view(credential({
+            "claude-opus-5-5": {"http_status": 500, "code": "upstream", "at": "2026-11-25T04:40:00Z"},
+            **FABLE_529,
+        }))
+        self.assertEqual([f["model"] for f in view["failures"]], ["claude-fable-5-2", "claude-opus-5-5"])
+        self.assertEqual(view["failures"][0]["type"], "overloaded_error")
+
+    def test_an_old_proxy_a_quiet_account_and_a_missing_one_are_told_apart(self):
+        self.assertIsNone(resets.proxy_view(credential())["failures"])
+        self.assertEqual(resets.proxy_view(credential({}))["failures"], [])
+        missing = resets.proxy_view(None)
+        self.assertFalse(missing["available"])
+        text = resets.format_proxy_view(missing, self.NOW)
+        self.assertIn("proxy state unavailable", text)
+        self.assertNotIn("no cooldown", text)
+
+    def test_claim_pins_accept_any_fraction_length(self):
+        # parse_iso shares the Go-time fraction fix, so a pin with 4 or 9 digits works on Python 3.9.
+        a = resets.parse_iso("2026-11-18T02:00:01.0021Z")
+        b = resets.parse_iso("2026-11-18T02:00:01.002100000Z")
+        self.assertEqual(a, b)
+
+    def test_go_timestamps_parse_with_any_fraction(self):
+        for stamp in ("2026-11-25T04:52:27Z", "2026-11-25T04:52:27.1Z", "2026-11-25T04:52:27.1234Z",
+                      "2026-11-25T04:52:27.123456789Z", "2026-11-25T04:52:27.123456789-08:00"):
+            self.assertIsNotNone(resets.parse_go_time(stamp), stamp)
+        self.assertEqual(resets.age_text("2026-11-25T04:52:27.123456789Z", self.NOW), "7m ago")
+        self.assertIsNone(resets.parse_go_time("2026-11-25T04:52:27"))  # no offset
+        self.assertEqual(resets.age_text("garbage", self.NOW), "at an unknown time")
+
+    def test_text_names_the_model_status_type_and_age(self):
+        view = resets.proxy_view(credential(
+            FABLE_529,
+            [{"scope": "credential", "reason": "credential_quota", "retry_at": "2026-11-25T05:41:00Z",
+              "remaining_seconds": 2459},
+             {"scope": "model", "model_key": "claude-fable-5-2", "reason": "quota", "remaining_seconds": 59}]))
+        text = resets.format_proxy_view(view, self.NOW)
+        self.assertIn("proxy cooldown: whole account credential_quota, 41m left", text)
+        self.assertIn("proxy cooldown: claude-fable-5-2 quota, 1m left", text)
+        copied = resets.proxy_view(credential({}, [
+            {"scope": "credential", "reason": "credential_quota", "remaining_seconds": 240},
+            {"scope": "model", "model_key": "claude-haiku-5-5", "reason": "credential_quota", "remaining_seconds": 240}]))
+        self.assertEqual(resets.format_proxy_view(copied, self.NOW).count("proxy cooldown:"), 1)
+        self.assertIn("last failure: claude-fable-5-2 HTTP 529 overloaded_error 7m ago", text)
+        self.assertIn("proxy: no cooldown", resets.format_proxy_view(resets.proxy_view(credential({})), self.NOW))
+        self.assertIn("not reported by this proxy",
+                      resets.format_proxy_view(resets.proxy_view(credential()), self.NOW))
+
+
+class ProxyHealthWordingTest(unittest.TestCase):
+    NOW = resets.datetime.datetime(2026, 11, 25, 5, 0, tzinfo=resets.datetime.timezone.utc)
+
+    def text(self, **fields):
+        entry = credential({})
+        entry.update(fields)
+        return resets.format_proxy_view(resets.proxy_view(entry), self.NOW)
+
+    def test_only_a_usable_entry_reads_as_no_cooldown(self):
+        self.assertIn("proxy: no cooldown", self.text())
+        for fields, expected in (({"disabled": True}, "disabled, never picked"),
+                                 ({"requires_sign_in": True, "status": "error", "unavailable": True},
+                                  "needs a new sign-in"),
+                                 ({"cooldowns": None}, "cooldowns unknown"),
+                                 ({"unavailable": True, "status": "error"}, "unavailable with no cooldown listed")):
+            text = self.text(**fields)
+            self.assertIn(expected, text, fields)
+            self.assertNotIn("no cooldown\n", text + "\n", fields)
+
+    def test_failures_sort_by_time_not_by_string(self):
+        view = resets.proxy_view(credential({
+            "a": {"http_status": 529, "type": "overloaded_error", "at": "2026-11-25T04:52:36Z"},
+            "b": {"http_status": 502, "type": "overloaded_error", "at": "2026-11-25T04:52:36.5Z"},
+        }))
+        self.assertEqual([f["model"] for f in view["failures"]], ["b", "a"])
+
+
+class StatusCommandTest(unittest.TestCase):
+    class StatusProxy(FakeProxy):
+        def __init__(self, entries=None, failure: Exception | None = None):
+            super().__init__([(200, usage_body())])
+            self.entries = entries or {}
+            self.failure = failure
+
+        def claude_accounts(self):
+            return [{"provider": "claude", "email": EMAIL}]
+
+        def claude_credentials(self):
+            if self.failure is not None:
+                raise self.failure
+            return self.entries
+
+    def run_status(self, proxy, json_output):
+        args = resets.build_parser().parse_args(["status", *(["--json"] if json_output else [])])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = resets.cmd_status(proxy, args)
+        return code, out.getvalue()
+
+    def test_one_failed_usage_read_does_not_hide_the_other_accounts(self):
+        other = "second@example.com"
+
+        class TwoAccounts(FakeProxy):
+            def claude_accounts(self):
+                return [{"provider": "claude", "email": EMAIL}, {"provider": "claude", "email": other}]
+
+            def claude_credentials(self):
+                return {EMAIL: credential({"claude-fable-5-2": {"http_status": 429, "type": "rate_limit_error",
+                                                                 "at": "2026-11-25T07:31:11Z"}}),
+                        other: credential({})}
+
+        # 403 is not retried, so the first account fails at once and the second still reads.
+        proxy = TwoAccounts([(403, {}), (200, usage_body(fable=18))])
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code, text = self.run_status(proxy, json_output=False)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{EMAIL}\n  usage unavailable: usage endpoint returned HTTP 403", text)
+        self.assertIn("last failure: claude-fable-5-2 HTTP 429 rate_limit_error", text)
+        self.assertIn(f"{other} (", text)
+        self.assertIn("Fable: 18% of its cap", text)
+        self.assertIn("usage could not be read for 1 of 2 account(s)", err.getvalue())
+
+        proxy = TwoAccounts([(403, {}), (200, usage_body(fable=18))])
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, raw = self.run_status(proxy, json_output=True)
+        accounts = json.loads(raw)["accounts"]
+        self.assertEqual(code, 1)
+        self.assertIn("HTTP 403", accounts[0]["error"])
+        self.assertEqual(accounts[1]["scoped"]["Fable"]["percent"], 18)
+
+    class TwoAccounts(FakeProxy):
+        OTHER = "second@example.com"
+
+        def claude_accounts(self):
+            return [{"provider": "claude", "email": EMAIL}, {"provider": "claude", "email": self.OTHER}]
+
+        def claude_credentials(self):
+            return {EMAIL: credential({"claude-fable-5-2": {"http_status": 529, "type": "overloaded_error",
+                                                             "at": "2026-11-25T07:31:11Z"}}),
+                    self.OTHER: credential({})}
+
+    def test_a_rate_limited_account_is_not_retried_and_the_report_goes_on(self):
+        proxy = self.TwoAccounts([(429, {}), (200, usage_body(fable=18))])
+        with mock.patch.object(resets.time, "sleep") as slept, contextlib.redirect_stderr(io.StringIO()):
+            code, text = self.run_status(proxy, json_output=False)
+        self.assertEqual(code, 1)
+        self.assertEqual(slept.call_count, 0)  # a 429 means the polling spacing was not met
+        self.assertIn("usage unavailable: usage endpoint returned HTTP 429", text)
+        self.assertIn("Fable: 18% of its cap", text)
+
+    def test_a_server_error_is_retried_once(self):
+        proxy = self.TwoAccounts([(503, {}), (200, usage_body(fable=40)), (200, usage_body(fable=18))])
+        with mock.patch.object(resets.time, "sleep") as slept, contextlib.redirect_stderr(io.StringIO()):
+            code, text = self.run_status(proxy, json_output=False)
+        self.assertEqual(code, 0)
+        self.assertEqual([c.args[0] for c in slept.call_args_list], [resets.STATUS_USAGE_WAIT_SECONDS])
+        self.assertIn("Fable: 40% of its cap", text)
+
+    def test_a_proxy_side_failure_for_one_account_does_not_hide_the_others(self):
+        class ProxyFails(self.TwoAccounts):
+            def upstream(self, email, method, url, body=None):
+                if email == EMAIL:
+                    raise urllib.error.HTTPError("http://proxy.invalid/v8/management/requests/api-call", 502,
+                                                 "Bad Gateway", {}, None)
+                return super().upstream(email, method, url, body)
+
+        proxy = ProxyFails([(200, usage_body(fable=18))])
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, raw = self.run_status(proxy, json_output=True)
+        self.assertEqual(code, 1)
+        failed, ok = json.loads(raw)["accounts"]
+        self.assertEqual(failed["error"], "management HTTP 502")
+        self.assertEqual(failed["proxy"]["failures"][0]["type"], "overloaded_error")
+        self.assertEqual(ok["scoped"]["Fable"]["percent"], 18)
+
+    def test_a_non_json_profile_body_does_not_crash_the_report(self):
+        class OddProfile(self.TwoAccounts):
+            def upstream(self, email, method, url, body=None):
+                if url == resets.PROFILE_URL:
+                    return 200, "not json"
+                return super().upstream(email, method, url, body)
+
+        proxy = OddProfile([(200, usage_body(fable=10)), (200, usage_body(fable=18))])
+        code, text = self.run_status(proxy, json_output=False)
+        self.assertEqual(code, 0)
+        self.assertIn("(unknown tier)", text)
+
+    def test_a_connection_lost_after_the_proxy_answered_exits_1_not_3(self):
+        class DropsAfterAnswering(self.TwoAccounts):
+            def upstream(self, email, method, url, body=None):
+                self.answered = True
+                raise resets.ProxyConnectionError("connection reset")
+
+        proxy = DropsAfterAnswering([])
+        with mock.patch.object(resets, "load_management_key", return_value="unused"), \
+                mock.patch.object(resets, "Proxy", return_value=proxy), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = resets.main(["status", "--host", "local"])
+        self.assertEqual(code, 1)  # PROXY_UNREACHABLE (3) would let --host auto fall back
+        self.assertIn("lost the connection", err.getvalue())
+
+    def test_a_lost_proxy_connection_still_ends_the_report(self):
+        class DropsMidway(FakeProxy):
+            def claude_accounts(self):
+                return [{"provider": "claude", "email": EMAIL}, {"provider": "claude", "email": "second@example.com"}]
+
+            def claude_credentials(self):
+                return {}
+
+            def upstream(self, email, method, url, body=None):
+                self.calls.append((method, url, email))
+                raise resets.ProxyConnectionError("connection reset")
+
+        proxy = DropsMidway([])
+        with self.assertRaises(resets.ProxyConnectionError):
+            self.run_status(proxy, json_output=False)
+        self.assertEqual([c[2] for c in proxy.calls], [EMAIL])  # the second account is never read
+
+    def test_status_shows_the_proxys_latest_failure(self):
+        code, text = self.run_status(self.StatusProxy({EMAIL: credential(FABLE_529)}), json_output=False)
+        self.assertEqual(code, 0)
+        self.assertIn("Fable: 99% of its cap", text)
+        self.assertIn("last failure: claude-fable-5-2 HTTP 529 overloaded_error", text)
+        code, raw = self.run_status(self.StatusProxy({EMAIL: credential(FABLE_529)}), json_output=True)
+        failure = json.loads(raw)["accounts"][0]["proxy"]["failures"][0]
+        self.assertEqual((failure["http_status"], failure["type"]), (529, "overloaded_error"))
+
+    def test_a_failed_credentials_read_keeps_the_usage_report(self):
+        not_found = urllib.error.HTTPError("http://proxy.invalid/v8/management/credentials", 404, "Not Found",
+                                           {}, None)
+        for failure, reason in ((not_found, "HTTP 404"),
+                                (resets.ProxyConnectionError("reset by peer"), "ProxyConnectionError")):
+            code, text = self.run_status(self.StatusProxy(failure=failure), json_output=False)
+            self.assertEqual(code, 0)
+            self.assertIn("Fable: 99% of its cap", text)
+            self.assertIn("proxy state unavailable", text)
+            self.assertIn(reason, text)
+            code, raw = self.run_status(self.StatusProxy(failure=failure), json_output=True)
+            self.assertFalse(json.loads(raw)["accounts"][0]["proxy"]["available"])
+
+    def test_an_account_missing_from_the_proxy_view_is_not_called_healthy(self):
+        code, text = self.run_status(self.StatusProxy({}), json_output=False)
+        self.assertEqual(code, 0)
+        self.assertIn("proxy state unavailable: the proxy has no entry for this account", text)
+        self.assertNotIn("no cooldown", text)
 
 
 class CheckClaimableTest(unittest.TestCase):
@@ -199,6 +462,76 @@ class ClaimTest(unittest.TestCase):
                              False, min_fable_percent=percent)
         self.assertEqual(proxy.calls, [])
 
+    def with_weekly_reset(self, resets_at, weekly=100):
+        body = usage_body(weekly=weekly)
+        body["limits"][0]["resets_at"] = resets_at
+        return body
+
+    def full_claim(self, proxy, **guards):
+        return resets.claim(proxy, EMAIL, "full-reset-2611", self.state, self.receipt,
+                            False, sleep=lambda _: None, **guards)
+
+    def test_weekly_guard_refuses_below_threshold_and_accepts_100(self):
+        proxy = FakeProxy([(200, usage_body(weekly=99))])
+        with self.assertRaisesRegex(resets.ResetError, "Weekly usage 99% is below required 100%"):
+            self.full_claim(proxy, min_weekly_percent=100)
+        self.assertEqual(proxy.posts(), [])
+
+        proxy = FakeProxy([(200, usage_body(weekly=100)), (200, usage_body(weekly=0))])
+        receipt = self.full_claim(proxy, min_weekly_percent=100)
+        self.assertEqual(len(proxy.posts()), 1)
+        self.assertEqual(receipt["min_weekly_percent"], 100)
+
+    def test_reset_window_pin_absorbs_jitter_seen_on_2026_11_18(self):
+        # The pin was whole-second; fresh reads reported these fractional drifts.
+        for reported in ("2026-11-25T02:00:00.932191+00:00", "2026-11-25T02:00:01.002000+00:00",
+                         "2026-11-24T18:00:00-08:00"):
+            proxy = FakeProxy([(200, self.with_weekly_reset(reported)), (200, usage_body(weekly=0))])
+            with self.subTest(reported=reported):
+                receipt = self.full_claim(proxy, min_weekly_percent=100, weekly_resets_at="2026-11-25T02:00:00Z")
+                self.assertEqual(len(proxy.posts()), 1)
+                self.assertEqual(receipt["weekly_resets_at_pin"],
+                                 {"pinned": "2026-11-25T02:00:00Z", "tolerance_seconds": 120.0})
+
+    def test_reset_window_pin_refuses_another_week_or_missing_time(self):
+        cases = {"next week": ("2026-12-02T02:00:00+00:00", "from pinned"),
+                 "past tolerance": ("2026-11-25T02:02:00.500+00:00", "from pinned"),
+                 "missing": (None, "no weekly reset time"),
+                 "naive": ("2026-11-25T02:00:00", "no UTC offset"),
+                 "garbage": ("soon", "not ISO 8601")}
+        for name, (reported, message) in cases.items():
+            proxy = FakeProxy([(200, self.with_weekly_reset(reported))])
+            with self.subTest(name), self.assertRaisesRegex(resets.ResetError, message):
+                self.full_claim(proxy, weekly_resets_at="2026-11-25T02:00:00Z")
+            self.assertEqual(proxy.posts(), [])
+            self.assertFalse(self.receipt.exists())
+
+    def test_bad_pin_or_tolerance_fails_before_network(self):
+        cases = [({"weekly_resets_at": "2026-11-25"}, "no UTC offset"),
+                 ({"weekly_resets_at": "tomorrow"}, "not ISO 8601"),
+                 ({"reset_tolerance": -1}, "reset tolerance"),
+                 ({"reset_tolerance": 86400}, "reset tolerance"),
+                 ({"reset_tolerance": float("nan")}, "reset tolerance"),
+                 ({"min_weekly_percent": 101}, "between 0 and 100"),
+                 ({"reset_tolerance": 5}, "needs --weekly-resets-at")]
+        for guards, message in cases:
+            proxy = FakeProxy([])
+            with self.subTest(guards=guards), self.assertRaisesRegex(resets.ResetError, message):
+                self.full_claim(proxy, **guards)
+            self.assertEqual(proxy.calls, [])
+
+
+class TimestampTest(unittest.TestCase):
+    def test_now_iso_keeps_subsecond_precision_and_offset(self):
+        fixed = resets.datetime.datetime(2026, 11, 19, 5, 49, 2, 431626, tzinfo=resets.datetime.timezone.utc)
+        with mock.patch.object(resets.datetime, "datetime", wraps=resets.datetime.datetime) as clock:
+            clock.now.return_value = fixed
+            stamp = resets.now_iso()
+        self.assertIn(":02.431626", stamp)
+        self.assertEqual(resets.parse_iso(stamp), fixed)
+        # A capture taken after a fractional start must not compare as earlier than it.
+        self.assertGreaterEqual(resets.parse_iso(stamp), resets.parse_iso("2026-11-19T05:49:02.431626Z"))
+
 
 class CliGuardTest(unittest.TestCase):
     def test_claim_requires_yes_or_dry_run(self):
@@ -247,6 +580,17 @@ class CliGuardTest(unittest.TestCase):
             self.assertIn("not the ops bundle", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
             self.assertEqual(sorted(path.name for path in release.rglob("*")), ["claude_usage_resets.py", "ops"])
+
+    def test_cli_weekly_guards_reach_claim(self):
+        proxy = FakeProxy([(200, usage_body(weekly=100))])
+        code, spy, _ = self.run_claim_cli(proxy, ["--dry-run", "--min-weekly-percent", "100",
+                                                  "--weekly-resets-at", "2026-11-18T02:00:00Z",
+                                                  "--reset-tolerance", "5"])
+        self.assertEqual(code, 0)
+        self.assertEqual(spy.call_args.kwargs["min_weekly_percent"], 100)
+        self.assertEqual(spy.call_args.kwargs["weekly_resets_at"], "2026-11-18T02:00:00Z")
+        self.assertEqual(spy.call_args.kwargs["reset_tolerance"], 5.0)
+        self.assertEqual(proxy.posts(), [])
 
     def test_cli_without_min_fable_percent_passes_none(self):
         proxy = FakeProxy([(200, usage_body(fable=98))])

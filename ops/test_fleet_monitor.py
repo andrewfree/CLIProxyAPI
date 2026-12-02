@@ -19,6 +19,7 @@ import unittest
 from unittest.mock import patch
 
 from ops import fleet_mac, fleet_monitor as monitor, fleet_monitor_probe as probe
+from ops import claude_usage_resets
 
 
 NOW = datetime(2026, 11, 18, 18, tzinfo=timezone.utc)
@@ -738,6 +739,112 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(records[0]["windows"], [])
         self.assertIsNone(records[0]["source_host"])
 
+    def test_probe_reports_why_a_login_needs_signing_in(self):
+        cases = [
+            ({"requires_sign_in": True, "refresh_error": {"code": "refresh_token_expired"}}, "refresh_token_expired"),
+            ({"requires_sign_in": True}, "sign-in-required"),
+            # Deployed servers before the classifier fix leave this retrying.
+            ({"requires_sign_in": False, "refresh_error": {"code": "invalid_grant"}}, "invalid_grant"),
+            ({"refresh_error": {"code": "refresh_failed"}}, None),
+            ({"refresh_error": "unexpected shape"}, None),
+            ({"refresh_error": {"code": ["invalid_grant"]}}, None),
+            ({"disabled": True, "requires_sign_in": True}, None),
+            ({}, None),
+        ]
+        for item, expected in cases:
+            with self.subTest(item=item):
+                self.assertEqual(probe.sign_in_need(item), expected)
+        account = {"provider": "claude", "account_id": "lockdown-tag", "index": "claude-index",
+                   "item": {"id": "claude-file", "requires_sign_in": True, "access_token_expires_at": SOON,
+                            "refresh_error": {"code": "refresh_token_expired"}}}
+        row = probe.collect_account(None, account, NOW, (), {}, {})
+        self.assertEqual((row["status"], row["sign_in"], row["access_expires_at"], row["unavailable"]),
+                         ("sign-in-required", "refresh_token_expired", SOON, False))
+
+    def test_sign_in_alert_texts_once_per_host_and_rearms(self):
+        def needing(need, expires=SOON, tag="lockdown-tag"):
+            return dict(sample(tag=tag, status="sign-in-required"), sign_in=need, access_expires_at=expires)
+
+        state = {}
+        healthy = dict(sample(tag="lockdown-tag"), sign_in=None)
+        observed = {"m5": host_report([healthy]), "will": host_report([needing("refresh_token_expired")])}
+        alerts = monitor.sign_in_alerts(state, observed, NOW)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("claude t3-demo on Will can no longer renew its login (refresh_token_expired)", alerts[0])
+        self.assertIn("Sign in again before", alerts[0])
+        self.assertEqual(monitor.sign_in_alerts(state, observed, NOW), [])
+
+        # An unreachable host keeps its alert state instead of re-arming.
+        outage = {"m5": host_report([healthy]), "will": host_report(state="unreachable")}
+        self.assertEqual(monitor.sign_in_alerts(state, outage, NOW), [])
+        self.assertEqual(monitor.sign_in_alerts(state, observed, NOW), [])
+
+        # A fresh login re-arms; a later failure after access expiry says it stopped serving.
+        recovered = {"m5": host_report([healthy]), "will": host_report([healthy])}
+        self.assertEqual(monitor.sign_in_alerts(state, recovered, NOW), [])
+        self.assertEqual(state["signin_alerts"], {})
+        stopped = {"m5": host_report([healthy]),
+                   "will": host_report([needing("invalid_grant", expires="2026-11-18T17:00:00+00:00")])}
+        alerts = monitor.sign_in_alerts(state, stopped, NOW)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("on Will needs a new sign-in (invalid_grant). It no longer serves requests.", alerts[0])
+
+        # An unavailable credential keeps its deadline and says it is not serving now.
+        monitor.sign_in_alerts(state, recovered, NOW)
+        cooling = {"m5": host_report([healthy]),
+                   "will": host_report([dict(needing("refresh_token_expired"), unavailable=True)])}
+        alerts = monitor.sign_in_alerts(state, cooling, NOW)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("Sign in again before", alerts[0])
+        self.assertTrue(alerts[0].endswith("It is not serving requests now."))
+
+        # An unknown expiry is treated as already stopped.
+        monitor.sign_in_alerts(state, recovered, NOW)
+        unknown = {"m5": host_report([healthy]), "will": host_report([needing("sign-in-required", expires=None)])}
+        self.assertIn("It no longer serves requests.", monitor.sign_in_alerts(state, unknown, NOW)[0])
+
+        # Incomplete, interrupted or paused reports keep alert state.
+        kept = dict(state["signin_alerts"])
+        partial = dict(host_report([]), quota_errors=["credentials"])
+        interrupted = dict(host_report([]), uncertain=True)
+        paused = monitor.paused_report({"paused_at": SOON})
+        for report in (partial, interrupted):
+            self.assertEqual(monitor.sign_in_alerts(state, {"m5": paused, "will": report}, NOW), [])
+            self.assertEqual(state["signin_alerts"], kept)
+
+        # A complete inventory that no longer lists the credential forgets it.
+        removed = {"m5": host_report([healthy]), "will": host_report([])}
+        monitor.sign_in_alerts(state, removed, NOW)
+        self.assertEqual(state["signin_alerts"], {})
+
+    def test_sign_in_alert_uses_the_remembered_alias(self):
+        row = dict(sample(tag="lockdown-tag", status="sign-in-required"), label="account-01234567",
+                   sign_in="refresh_token_expired", access_expires_at=SOON)
+        state = {"inventory": {"lockdown-tag": {"provider": "claude", "label": "t3-lockdown", "hosts": ["will"]}}}
+        alerts = monitor.sign_in_alerts(state, {"m5": host_report([]), "will": host_report([row])}, NOW)
+        self.assertTrue(alerts[0].startswith("claude t3-lockdown on Will"))
+
+    def test_sign_in_alert_survives_a_failed_text_without_repeating(self):
+        row = dict(sample(percent=50), sign_in="refresh_token_expired", access_expires_at=SOON)
+        with (tempfile.TemporaryDirectory() as directory, patch.object(monitor, "DAILY_AT", time(23, 59, 59)),
+              patch.object(monitor, "run_host") as runs,
+              patch.object(monitor, "run_parity", return_value={"status": "equal"}),
+              patch.object(monitor, "notify_message", side_effect=[
+                  monitor.TEXT_NOT_SENT, monitor.TEXT_SENT]) as notify,
+              patch("sys.stderr")):
+            root = Path(directory)
+            for tick in range(3):
+                runs.side_effect = [host_report([dict(row, sign_in=None)]), host_report([row])]
+                with patch.object(monitor, "now_utc", return_value=NOW + timedelta(minutes=5 * tick)):
+                    monitor.tick(root, deepcopy(HOSTS), root, [], no_notify=False)
+            messages = [call.args[0] for call in notify.call_args_list]
+            self.assertEqual(len(messages), 2)
+            for message in messages:
+                self.assertEqual(message.count("can no longer renew its login"), 1)
+                self.assertIn("on Will", message)
+            state = monitor.read_json(root / "monitor-state.json", {})
+            self.assertEqual(state["signin_alerts"], {"will:test-account": "refresh_token_expired"})
+
     def test_missing_sample_does_not_rearm_threshold(self):
         state = {}
         record = sample(percent=92)
@@ -898,6 +1005,20 @@ class MonitorTests(unittest.TestCase):
                     self.assertFalse(any(isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitOr) for n in ast.walk(note)),
                                      f"{name}.py line {note.lineno} uses a runtime X | Y annotation")
 
+
+
+class ClaudeUsageResetsOnAppleSystemPythonTest(unittest.TestCase):
+    """This file runs under /usr/bin/python3 (3.9), where fromisoformat takes only 3 or 6 fraction digits."""
+
+    def test_claim_pins_and_go_times_accept_any_fraction_length(self):
+        pin = claude_usage_resets.parse_iso("2026-11-18T02:00:01.0021Z")
+        self.assertEqual(pin, claude_usage_resets.parse_iso("2026-11-18T02:00:01.002100000Z"))
+        self.assertEqual(claude_usage_resets.parse_go_time("2026-11-25T04:52:27.123456789Z"),
+                         claude_usage_resets.parse_go_time("2026-11-25T04:52:27.123456Z"))
+
+    def test_now_iso_always_has_six_fraction_digits(self):
+        stamp = claude_usage_resets.now_iso()
+        self.assertRegex(stamp, r"T\d{2}:\d{2}:\d{2}\.\d{6}[+-]\d{2}:\d{2}$")
 
 if __name__ == "__main__":
     unittest.main()

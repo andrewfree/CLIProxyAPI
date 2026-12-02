@@ -20,7 +20,7 @@ class BundleLaunchAgentsTest(unittest.TestCase):
         self.assertIn("ops/fleet_mac.py", allowlist)
         for job, script, seconds, args in (
             ("watchdog", "cliproxy_watchdog.py", 120, []),
-            ("log-archive", "archive_logs.py", 300, ["--archive-only"]),
+            ("log-archive", "archive_logs.py", 300, ["--prune"]),
         ):
             label = "com.rever.cliproxy-" + job
             with self.subTest(label=label):
@@ -58,12 +58,14 @@ class BundleLaunchAgentsTest(unittest.TestCase):
             self.assertFalse((root / "Library").exists())
 
     @unittest.skipUnless(sys.platform == "darwin", "needs macOS plutil and zsh")
-    def test_installer_requires_archive_only_before_installing_either_job(self):
+    def test_installer_requires_one_explicit_archive_mode_before_installing_either_job(self):
         ops = Path(__file__).resolve().parent
         for args, allowed in (
-            ([], False), (["--prune"], False), (["--archive-only\n"], False),
-            (["--archive-only", "--prune"], False),
-            (["--prune", "--archive-only"], False), (["--verbose", "--archive-only"], True),
+            ([], False), (["--verbose"], False), (["--archive-only\n"], False), (["--prune\n"], False),
+            (["--archive-only", "--prune"], False), (["--prune", "--archive-only"], False),
+            (["--prune", "--prune"], False), (["--verbose", "--prune"], False),
+            (["--prune", "--mount-point", "/"], False), (["--prune", "--min-age-seconds", "60"], False),
+            (["--prune"], True), (["--archive-only"], True),
         ):
             with self.subTest(args=args), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -84,7 +86,7 @@ class BundleLaunchAgentsTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0 if allowed else 1, result)
                 self.assertEqual((root / "Library/LaunchAgents").exists(), allowed)
                 if not allowed:
-                    self.assertIn("requires --archive-only and forbids --prune", result.stderr)
+                    self.assertIn("must end with exactly one of --archive-only or --prune and nothing else", result.stderr)
 
     @unittest.skipUnless(sys.platform == "darwin", "needs macOS plutil and zsh")
     def test_installer_uses_validated_bytes_after_bundle_switch(self):
@@ -290,7 +292,8 @@ class BundleJobsTest(unittest.TestCase):
             "archive_logs.py": ["--check-only", "--mount-point", str(self.root / "not-mounted")],
             "auth_health.py": ["--json"],
         }
-        for name in (*jobs, "fleet_mac.py", "instance_root.py"):
+        # archive_logs.py imports fsync_path from backup_log_archive.py, which the bundle ships.
+        for name in (*jobs, "fleet_mac.py", "instance_root.py", "backup_log_archive.py"):
             (release / name).write_bytes((ops / name).read_bytes())
             (live / name).symlink_to(Path(".fleet-current") / name)
         fake_environment = {"CLIPROXY_DOCKER": "/usr/bin/false", "CLIPROXY_CURL": "/usr/bin/false",

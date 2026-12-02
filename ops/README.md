@@ -354,9 +354,13 @@ receipt.
 Factory reset, Docker volume deletion, and deleting `Docker.raw` are never watchdog actions.
 
 `com.rever.cliproxy-log-archive` runs at login and every 300 seconds with
-`--archive-only`, keeping the Mac copies. It considers closed `.log` and
-`.log.gz` files at least one hour old, including Lumberjack's closed
-`main-<timestamp>.log` rotations. The active `main.log` stays local.
+`--prune`. It considers closed `.log` and `.log.gz` files at least one hour
+old, including Lumberjack's closed `main-<timestamp>.log` rotations. It copies
+each one to the Storage archive and verifies the copy. It removes the Mac copy
+only once a committed encrypted backup part on Innie also holds the same bytes,
+about 1.5 to 2.5 days later. The active `main.log` stays local. When Storage is
+not mounted, the job copies and removes nothing. When Innie is not mounted, it
+still copies but removes nothing.
 
 ## Install and inspect
 
@@ -524,17 +528,64 @@ claim request copied from Claude Code, and the 2026-11-11 Fable reset record.
 The durable archive is:
 
 ```text
-/Volumes/Innie/backups/llm-logs/cliproxy/m5/live/
+/Volumes/Storage/backups/llm-logs/cliproxy/m5/live/
 ```
 
-Until November 18, 2026 it was `/Users/rever/Volumes/TheCloud/backups/llm-logs/cliproxy/m5/live/`. That NAS share filled up (0 bytes free), so no log was archived or pruned and the Mac data volume fell to about 6 GiB free. Andrew chose Innie, a local drive with about 600 GiB free. The T9 drive had just thrown a disk error. Logs archived before that date stay on TheCloud. To switch destinations, update the two archive variables in the tracked `ops/com.rever.cliproxy-log-archive.plist` and `ops/test_launchd_plist.py` in one PR, then follow the installation steps below.
+Andrew chose Storage on November 25, 2026. It is an APFS volume on a 4 TB external USB disk, which supports the hard links the archive needs. It shares that disk's space with the T9 volume: on November 25 the container had 348 GB unallocated before the Innie copy, about 126 GB after it. Innie grew 18 to 41 GB a day, so Storage fills within about a week unless the OpenObserve log sweeper (PR #38) removes local logs that it has verified. Check `diskutil info /Volumes/Storage` (Container Free Space); `df` overstates the free space on a shared container. From November 18 to 25 the archive was on Innie (`/Volumes/Innie/backups/llm-logs/cliproxy/m5/live/`). Its copies are moved to Storage and verified with `shasum -a 256 --strict -c SHA256SUMS` before the Storage job is installed and before Innie is cleaned up. Until November 18 the archive was `/Users/rever/Volumes/TheCloud/backups/llm-logs/cliproxy/m5/live/`. That NAS share filled up (0 bytes free), so no log was archived or pruned and the Mac data volume fell to about 6 GiB free. Logs archived before that date stay on TheCloud. To switch destinations, update in one PR the two archive variables in `ops/com.rever.cliproxy-log-archive.plist` and `ops/test_launchd_plist.py`, the defaults in `ops/archive_logs.py`, and `mount=` in the repair procedure below, then follow the installation steps below. Copy the old archive with its `SHA256SUMS` before installing the new plist, and never copy `SHA256SUMS` over again once the new job runs: that would drop the lines it appended.
 
 Closed logs are grouped by UTC modification date under `requests/YYYY/MM/DD/`.
 Each new copy is SHA-256 verified and recorded in the append-only `SHA256SUMS`
 manifest. The command keeps local copies by default. `--archive-only` explicitly
 selects that mode, and `--prune` explicitly allows deletion after verification.
-The flags are mutually exclusive. Archive-only runs keep a verification index in
-`ops/runtime/archive-index.json` under the instance root. The job counts a
+The flags are mutually exclusive. The scheduled job passes `--prune`. Andrew
+chose on November 29, 2026 to remove each Mac copy only while two other copies
+remain: the Storage copy and the [encrypted backup](#encrypted-backup-of-the-archive)
+on Innie. From November 22 the job ran `--archive-only`, and by November 28
+`~/cliproxy/logs` had grown to 25.4 GiB.
+
+Every run archives each closed log at least an hour old
+(`CLIPROXY_LOG_MIN_AGE_SECONDS`, 3600) as before. A prune run then deletes a
+Mac copy only after all of these hold:
+
+- the archive root and `SHA256SUMS` already exist on the mounted volume (a prune
+  run never creates them, so a different disk mounted as Storage is refused);
+- the run creates each archive folder level itself and refuses symlinks, so no
+  copy or folder can end up outside the archive root;
+- the file and its Storage copy hash to the same SHA-256 in this run, and the
+  copy is recorded in `SHA256SUMS`;
+- that exact archive path, with that SHA-256, is listed in the `.members` file
+  of a committed encrypted backup part on Innie (`.tar.zst.age`, `.members` and
+  `.sha256` all present), read from `CLIPROXY_LOG_BACKUP_ROOT` on the mounted
+  `CLIPROXY_LOG_BACKUP_MOUNT` (the backup job's own defaults);
+- every copy about to lose its Mac twin, its folders and `SHA256SUMS` are
+  flushed with `F_FULLFSYNC`, which empties the USB drive's write cache, and so
+  are the three files of each backup part the run relies on and the backup
+  folder on Innie's SD card. A failing `F_FULLFSYNC`, or a part that has gone
+  since it was read, keeps the Mac copy; the run never falls back to plain
+  `fsync`.
+
+So a log stays on the Mac until the backup has packed it, which takes until the
+next 04:30 run after its UTC day and the following one have both ended: about 1.5
+to 2.5 days. There is no window with a single copy. A log that waits is checked
+through the index, so it is not hashed again every five minutes. Before it
+hashes any log it could remove, a run flushes the Storage archive and the Innie
+backup folder once. If either disk refuses `F_FULLFSYNC`, every log goes
+through the index and nothing is removed. Files that reach a day after its first
+backup part wait for the next part.
+
+The run counts a failure and keeps every Mac copy when Storage is unmounted or
+read-only, the `SHA256SUMS` tail is malformed, the archive root or manifest is
+missing, a flush fails, or Innie is unmounted or its backup root missing or
+unreadable. When Storage is full, logs not yet copied stay, while logs already
+on Storage and in a backup part can still be removed. In these cases
+`~/cliproxy/logs` grows again, and the only sign is `failures=` in
+`ops/runtime/archive.log`, because the job's output goes to `/dev/null`. A log
+whose day is not backed up yet just waits, with no failure. Check
+`diskutil info /Volumes/Storage` for container free space. Read older logs
+under `/Volumes/Storage/backups/llm-logs/cliproxy/m5/live/requests/YYYY/MM/DD/`.
+Both modes keep a verification index in
+`ops/runtime/archive-index.json` under the instance root. A log about to be
+removed is always hashed again instead. The job counts a
 file as `skipped_by_index` when the source and archive metadata still match,
 and `SHA256SUMS` has the recorded inode and is at least as long as recorded.
 Device numbers assigned during attachment are excluded from the index.
@@ -548,6 +599,50 @@ archive records until the manifest is repaired.
 Publishing a new archive copy requires hard-link support on the archive
 filesystem so competing writers can preserve both copies. Archive failures
 are reported in `ops/runtime/archive.log`.
+
+### Encrypted backup of the archive
+
+`com.rever.cliproxy-log-backup` runs `ops/backup_log_archive.py` daily at 04:30. It keeps a second, encrypted copy of the archive on Innie at `/Volumes/Innie/backups/llm-logs-encrypted/cliproxy/m5/`. Andrew chose this on November 25, 2026: a copy for recovery on Innie, encrypted, kept forever. OpenObserve on Will provides search.
+
+- **One part per finished UTC day.** The job reads `SHA256SUMS`, skips the current and previous UTC day because the archiver may still add to them, and packs each older day's files that no committed part holds yet. It tars, compresses with zstd and encrypts with age to the public recipient in the plist. Later arrivals for a day go into the next part.
+- **Checked while packing.** Each file's SHA-256 must match its manifest record, and the file must not change while it is read. Otherwise that day's part is not committed and is logged as a failure. Later days still run, and the run exits 1 at the end.
+- **Committed last, never replaced.** A part is `<day>.partNN.tar.zst.age`, then `.members`, then `.sha256`, which holds the ciphertext digest. Files are created exclusively and published with a hard link, so an existing name is never replaced, and each step is flushed to the card first. A part counts only when all three files exist. A failed attempt removes only the unfinished files it created. Once its `.sha256` is linked a part stays, even if a later step fails or the run is interrupted, because the archive job may already have removed Mac copies on its strength. The log then says the part is committed, or may be committed when its marker cannot be checked, but finishing it failed. A marker that cannot be checked counts as linked. A run killed outright leaves its `.partial` files; the next run skips that part number, and they can be removed while no backup run holds the lock. Committed parts are never deleted.
+- **Free space.** A part is refused unless the card has its uncompressed size plus 2 GiB free. Messages from age and zstd go to the log.
+- **Key.** The recipient is the public half of the age key the OpenObserve backup work made on November 24. Its private half has a passphrase-protected recovery copy on Will, and a copy on this Mac. The daily job never reads the private key.
+- **What stays readable.** The `.members` lists and `.sha256` markers are not encrypted, so file names and plaintext SHA-256 values are visible on Innie. That lets `--check`, restores and later runs work without the private key.
+- **Lock and logs.** The lock file `.backup.lock` lives in the backup folder, so runs from any checkout exclude each other. Runs log to `ops/runtime/log-backup.log` under the instance root. A successful backup run writes `ops/runtime/log-backup-last-success`.
+
+Check every ciphertext against its `.sha256` without a key, or decrypt and check every member with the private key. `--verify` appends a line to each part's `.verified` file. Both modes report every failing part and exit 1, and a `--day` with no committed part fails:
+
+```sh
+python3 ops/backup_log_archive.py --check --verbose
+python3 ops/backup_log_archive.py --verify --identity <age identity file> --verbose
+```
+
+**Restore a file.** Find its part, then decrypt and extract only that path:
+
+```sh
+cd /Volumes/Innie/backups/llm-logs-encrypted/cliproxy/m5
+rg -l '<log file name>' *.members
+age -d -i <age identity file> <day>.partNN.tar.zst.age | zstd -dc | tar -xf - requests/YYYY/MM/DD/<log file name>
+```
+
+A part is one stream, so damage inside a ciphertext loses the files after it in that part. Run `--check` after anything unusual happens to Innie.
+
+**Retire a damaged part.** Rename its marker, for example `mv <part>.sha256 <part>.sha256.retired`. The next backup run packs that part's files again from Storage, if they are still there.
+
+**Install.** Run from a clean worktree at the reviewed, merged commit, after Andrew's `promote fleet <id>` phrase. Ship the bundle, then install the plist verbatim: P0 requires an installed copy to match the shipped bytes.
+
+```sh
+commit=$(git rev-parse HEAD)
+python3 ops/fleetctl.py ship --host m5 --commit "$commit" --apply
+label=com.rever.cliproxy-log-backup
+install -m 0644 "$HOME/cliproxy-live/ops/$label.plist" "$HOME/Library/LaunchAgents/$label.plist"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$label.plist"
+launchctl kickstart "gui/$(id -u)/$label"   # first run now; it takes hours on the SD card
+```
+
+After the first run, run `--verify` once. It is the only proof that the shipped recipient matches the private key. Innie is an SD card that writes about 7 MB/s.
 
 ### Repair a malformed manifest tail
 
@@ -566,7 +661,7 @@ and investigate before changing the manifest.
   domain="gui/$(id -u)"
   export instance="$HOME/cliproxy"
   bundle="$HOME/cliproxy-live/ops"
-  mount=/Volumes/Innie
+  mount=/Volumes/Storage
   export archive="$mount/backups/llm-logs/cliproxy/m5/live"
   launchctl disable "$domain/$label"
   if launchctl print "$domain/$label" >/dev/null 2>&1; then
@@ -669,8 +764,10 @@ if release is None or manifest.get("commit") != commit:
 data, mode = fleet_bundle.read_regular(release / staged.name)
 if fleet_bundle.file_record(data, mode) != manifest["files"].get(f"ops/{staged.name}"):
     raise SystemExit("Archive plist does not match the active bundle manifest")
-expected = ["/opt/homebrew/bin/python3", str(root / "archive_logs.py"), "--archive-only"]
-if plistlib.loads(data).get("ProgramArguments") != expected:
+arguments = plistlib.loads(data).get("ProgramArguments")
+prefix = ["/opt/homebrew/bin/python3", str(root / "archive_logs.py")]
+if (not isinstance(arguments, list) or arguments[:2] != prefix
+        or arguments[2:] not in (["--prune"], ["--archive-only"])):
     raise SystemExit("Unexpected log archive ProgramArguments")
 staged.write_bytes(data)
 PY
@@ -682,11 +779,15 @@ PY
 )
 ```
 
-Confirm the loaded arguments include `--archive-only`. Require a fresh
-completed run after `bootstrap` with both `pruned=0` and `failures=0` in the
-same summary line in `ops/runtime/archive.log` under the Mac instance root.
-When an eligible new log is available, confirm the archive copy and its
-manifest entry appear and the Mac copy remains.
+Confirm the loaded arguments end with `--prune`, or with `--archive-only`
+after a rollback to a bundle from November 22 to 28. Require a fresh completed
+run after `bootstrap` with `failures=0` in its summary line in
+`ops/runtime/archive.log` under the Mac instance root. With `--prune`, when an
+eligible new log is available, confirm its archive copy and manifest entry
+appear and the Mac copy stays, because no backup part holds it yet. For a day
+already in a committed backup part, confirm a run counts its logs under
+`pruned` and their Mac copies are gone. Logs younger than an hour stay. With
+`--archive-only`, require `pruned=0` and confirm the Mac copy remains.
 
 To roll back the activation, return the job to its disabled and unloaded state.
 
