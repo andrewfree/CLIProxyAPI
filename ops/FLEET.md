@@ -352,7 +352,7 @@ Since November 11, M5's proxy also serves three NVIDIA-hosted models as an OpenA
 The November 14 direct Z.ai Coding Plan activation added GLM 5.3 routes on both hosts. See [the GLM routing guide](GLM_ROUTING.md) for verified aliases, client-key layout compatibility, and the extra-reload workaround required on Will. Since November 18 the client ID `glm-5.2` maps to upstream `glm-5.3` on both hosts.
 
 On December 1, both hosts added `glm-5.4` and completed a request through
-the same Coding Plan provider. [Activation and verification](GLM_ROUTING.md#december-1-2026-activation)
+the same Coding Plan provider. See [activation and verification](GLM_ROUTING.md#december-1-2026-activation).
 
 M1 is a client, not a third proxy host. On November 2, its T3 instance gained an enabled `codex_cliproxy` profile named `Codex - CLIProxy Will primary`, using `http://100.98.74.67:8317/v1`. The profile uses the Responses API and a local token helper. The client key has mode `0600`, and the helper has mode `0700`. Setup preserved all existing profiles and unrelated settings, and revoked its temporary T3 setup session. This profile is available for selection in new sessions. Existing threads keep their selected providers.
 

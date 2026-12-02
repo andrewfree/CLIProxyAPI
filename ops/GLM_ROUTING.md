@@ -10,16 +10,19 @@ logs, and reports.
 
 Mac and Will both map the client ID `glm-5.4` to the upstream model
 `glm-5.4` in the existing `zai-coding-plan` provider. Mac reloaded through
-the v8 management API with `If-Match`. Will reloaded after an in-place edit
-to its bind-mounted config. Both containers kept their original start times.
+the v8 management API with `If-Match`. Will picked up an in-place edit to its
+bind-mounted config on the first watcher reload; no extra reload was needed.
+Both containers kept their original start times.
 
 Both client keys on each host listed `glm-5.4` under `zai-coding-plan`.
 One `/v1/chat/completions` request per host returned HTTP 200, the exact model
-ID, and `GLM54_OK`. Both instance verifiers passed.
+ID, and `GLM54_OK`. Both instance verifiers passed. Parity showed only the
+pin drift seen before activation.
 
-Both client keys on each host also listed `glm-5.3-flash` and `glm-5p3-flash`
-under `zai-coding-plan`. Both aliases map to upstream `glm-5.3-flash`. The
-authenticated Z.ai catalogs listed the model, and both Cursor catalogs
+The existing Flash aliases `glm-5.3-flash` and `glm-5p3-flash` were also
+listed under `zai-coding-plan` by both client keys on each host. Both map to
+upstream `glm-5.3-flash`. The authenticated Z.ai catalogs listed
+`glm-5.3-flash`, and both Cursor catalogs
 omitted the two aliases. The Mac completion check returned Z.ai code `1308`
 with HTTP 429. Z.ai reported the five-hour quota at 100% from both hosts.
 That quota prevented a fresh Flash completion at closeout.
@@ -27,6 +30,9 @@ That quota prevented a fresh Flash completion at closeout.
 At activation, the T3 delegation catalog listed `zai-coding-plan/glm-5.4`
 under OpenCode. The T3 Codex and Claude CLIProxy profile catalogs still
 omitted the model ID.
+
+Each host keeps its private backups and receipts for this change under
+`ops/runtime/glm-5.4-20261201/`; `STATUS.md` there names them.
 
 ## Verified aliases
 
