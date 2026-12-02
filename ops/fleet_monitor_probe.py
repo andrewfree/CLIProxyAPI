@@ -417,7 +417,7 @@ def sign_in_need(item):
     code = obj(item.get("refresh_error")).get("code")
     if item.get("requires_sign_in") is True:
         return code if isinstance(code, str) and code else "sign-in-required"
-    return code if code in RENEWAL_REFUSED_CODES else None
+    return code if isinstance(code, str) and code in RENEWAL_REFUSED_CODES else None
 
 
 def collect_account(api, account, now, visited, not_before, egress, deadline=None):

@@ -395,6 +395,8 @@ def sign_in_alerts(state, observed, now):
     """Text once per host and credential when a login can no longer renew."""
     alerts = []
     active = state.setdefault("signin_alerts", {})
+    # A row collected past the deadline has an opaque label; prefer the remembered alias.
+    aliases = {tag: entry["label"] for tag, entry in state.get("inventory", {}).items() if entry.get("label")}
     for host, report in observed.items():
         place = "Will" if host == "will" else "Mac"
         seen = set()
@@ -408,14 +410,17 @@ def sign_in_alerts(state, observed, now):
             if key in active:
                 continue
             active[key] = need
+            name = row["provider"] + " " + aliases.get(row["account_id"], row["label"])
             expires = probes.timestamp(row.get("access_expires_at"))
-            # A rejected access token leaves routing before its expiry time.
-            if expires is not None and expires > now and not row.get("unavailable"):
-                alerts.append(f"{account_name(row)} on {place} can no longer renew its login ({need}). "
-                              f"Sign in again before {display_time(row['access_expires_at'])}, when it stops serving.")
+            if expires is not None and expires > now:
+                text = (f"{name} on {place} can no longer renew its login ({need}). Sign in again before "
+                        f"{display_time(row['access_expires_at'])}, when its access token expires.")
+                # A quota cooldown or a rejected access token stops routing before that time.
+                if row.get("unavailable"):
+                    text += " It is not serving requests now."
             else:
-                alerts.append(f"{account_name(row)} on {place} needs a new sign-in ({need}). "
-                              "It no longer serves requests.")
+                text = f"{name} on {place} needs a new sign-in ({need}). It no longer serves requests."
+            alerts.append(text)
         # Forget credentials a complete inventory no longer lists.
         if report.get("reachability") == "ok" and not report["quota_errors"] and not report.get("uncertain"):
             for key in [key for key in active if key.startswith(host + ":") and key not in seen]:

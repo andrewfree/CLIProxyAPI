@@ -675,6 +675,7 @@ class MonitorTests(unittest.TestCase):
             ({"requires_sign_in": False, "refresh_error": {"code": "invalid_grant"}}, "invalid_grant"),
             ({"refresh_error": {"code": "refresh_failed"}}, None),
             ({"refresh_error": "unexpected shape"}, None),
+            ({"refresh_error": {"code": ["invalid_grant"]}}, None),
             ({"disabled": True, "requires_sign_in": True}, None),
             ({}, None),
         ]
@@ -716,18 +717,40 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(len(alerts), 1)
         self.assertIn("on Will needs a new sign-in (invalid_grant). It no longer serves requests.", alerts[0])
 
-        # A credential already out of routing is not described as still serving.
+        # An unavailable credential keeps its deadline and says it is not serving now.
         monitor.sign_in_alerts(state, recovered, NOW)
-        rejected = {"m5": host_report([healthy]),
-                    "will": host_report([dict(needing("unauthorized"), unavailable=True)])}
-        alerts = monitor.sign_in_alerts(state, rejected, NOW)
+        cooling = {"m5": host_report([healthy]),
+                   "will": host_report([dict(needing("refresh_token_expired"), unavailable=True)])}
+        alerts = monitor.sign_in_alerts(state, cooling, NOW)
         self.assertEqual(len(alerts), 1)
-        self.assertIn("needs a new sign-in (unauthorized). It no longer serves requests.", alerts[0])
+        self.assertIn("Sign in again before", alerts[0])
+        self.assertTrue(alerts[0].endswith("It is not serving requests now."))
+
+        # An unknown expiry is treated as already stopped.
+        monitor.sign_in_alerts(state, recovered, NOW)
+        unknown = {"m5": host_report([healthy]), "will": host_report([needing("sign-in-required", expires=None)])}
+        self.assertIn("It no longer serves requests.", monitor.sign_in_alerts(state, unknown, NOW)[0])
+
+        # Incomplete, interrupted or paused reports keep alert state.
+        kept = dict(state["signin_alerts"])
+        partial = dict(host_report([]), quota_errors=["credentials"])
+        interrupted = dict(host_report([]), uncertain=True)
+        paused = monitor.paused_report({"paused_at": SOON})
+        for report in (partial, interrupted):
+            self.assertEqual(monitor.sign_in_alerts(state, {"m5": paused, "will": report}, NOW), [])
+            self.assertEqual(state["signin_alerts"], kept)
 
         # A complete inventory that no longer lists the credential forgets it.
         removed = {"m5": host_report([healthy]), "will": host_report([])}
         monitor.sign_in_alerts(state, removed, NOW)
         self.assertEqual(state["signin_alerts"], {})
+
+    def test_sign_in_alert_uses_the_remembered_alias(self):
+        row = dict(sample(tag="lockdown-tag", status="sign-in-required"), label="account-01234567",
+                   sign_in="refresh_token_expired", access_expires_at=SOON)
+        state = {"inventory": {"lockdown-tag": {"provider": "claude", "label": "t3-lockdown", "hosts": ["will"]}}}
+        alerts = monitor.sign_in_alerts(state, {"m5": host_report([]), "will": host_report([row])}, NOW)
+        self.assertTrue(alerts[0].startswith("claude t3-lockdown on Will"))
 
     def test_sign_in_alert_survives_a_failed_text_without_repeating(self):
         row = dict(sample(percent=50), sign_in="refresh_token_expired", access_expires_at=SOON)

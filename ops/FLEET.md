@@ -495,7 +495,10 @@ ones need a restart or `codex_cliproxy_mac`, because the Codex wrapper picks a
 host only at session start. A Will egress failure leaves `/healthz` green, so
 that text advises selecting the `_mac` profile for Codex-family. The monitor also texts when an account
 crosses 90% of a known weekly or monthly quota, becomes capped, or enters a
-proxy quota cooldown without a known active cap. The monitor remembers caps
+proxy quota cooldown without a known active cap. It texts once when a Claude,
+Codex, Kimi or Z.ai login on either host can no longer renew. That warning
+names the time the access token expires, because the proxy keeps an unexpired
+token serving after the refusal, and re-arms after a fresh login. The monitor remembers caps
 across deferred readings. The cooldown alert re-arms an hour after the
 latest observed cooldown ends. Transitions in one tick share
 a text. The first tick at or after 09:00 Mac local time sends the day's
