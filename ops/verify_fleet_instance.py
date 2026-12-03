@@ -1,3 +1,4 @@
+import argparse
 import collections
 import hashlib
 import json
@@ -6,6 +7,11 @@ import subprocess
 import urllib.request
 
 from fleet_routing import routing_policy_matches, routing_policy_values
+
+parser = argparse.ArgumentParser(description="Verify the running CLIProxy fleet instance.")
+parser.add_argument("--require-unlimited-request-logs", action="store_true",
+                    help="Require the Mac request logger and disable both local deletion limits.")
+args = parser.parse_args()
 
 root = pathlib.Path.cwd()
 release = json.loads((root / 'ops/fleet-release.json').read_text())
@@ -72,6 +78,11 @@ expected = {
     'routing_policy_matches': True,
     'do_not_track': True,
 }
+if args.require_unlimited_request_logs:
+    observed["request_log"] = config.get("request-log")
+    observed["logs_max_total_size_mb"] = config.get("logs-max-total-size-mb")
+    observed["error_logs_max_files"] = config.get("error-logs-max-files")
+    expected.update(request_log=True, logs_max_total_size_mb=0, error_logs_max_files=0)
 failures = [name for name, value in expected.items() if observed.get(name) != value]
 print(json.dumps({'platform': arch, 'observed': observed, 'failures': failures}, indent=2))
 raise SystemExit(bool(failures))

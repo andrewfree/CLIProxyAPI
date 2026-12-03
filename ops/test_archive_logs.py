@@ -81,7 +81,7 @@ class LogArchiverTest(unittest.TestCase):
 
     def test_archives_and_prunes_only_old_closed_logs(self) -> None:
         old_request = self.write_log(
-            "v1-responses-old.log", b"closed request\n", age_seconds=7_200
+            "v1-responses-old-closed--2026-11-24T120000-12345678.log", b"closed request\n", age_seconds=7_200
         )
         active_main = self.write_log("main.log", b"active\n", age_seconds=7_200)
         recent_request = self.write_log(
@@ -102,16 +102,52 @@ class LogArchiverTest(unittest.TestCase):
         self.assertTrue(active_main.exists())
         self.assertTrue(recent_request.exists())
         self.assertTrue(unrelated.exists())
-        archived = list((self.archive / "requests").rglob("v1-responses-old.log"))
+        archived = list((self.archive / "requests").rglob("v1-responses-old-closed--2026-11-24T120000-12345678.log"))
         self.assertEqual(len(archived), 1)
         self.assertEqual(archived[0].read_bytes(), b"closed request\n")
         manifest = (self.archive / "SHA256SUMS").read_text(encoding="utf-8")
         self.assertIn("requests/", manifest)
-        self.assertIn("v1-responses-old.log", manifest)
+        self.assertIn("v1-responses-old-closed--2026-11-24T120000-12345678.log", manifest)
+
+    def test_prune_keeps_open_legacy_and_incomplete_captures(self) -> None:
+        legacy = self.write_log("v1-responses-legacy.log", b"first\n", age_seconds=7_200)
+        incomplete = self.write_log(
+            "incomplete-v1-responses-capture--2026-11-24T120000-12345678.log",
+            b"incomplete\n", age_seconds=7_200,
+        )
+        with legacy.open("ab") as writer:
+            self.assertEqual(self.archiver(prune=False).run().archived, 2)
+            self.back_up()
+            result = self.archiver(prune=True).run()
+            writer.write(b"later bytes\n")
+        self.assertEqual((result.pruned, result.failures), (0, 0))
+        self.assertEqual(legacy.read_bytes(), b"first\nlater bytes\n")
+        self.assertEqual(incomplete.read_bytes(), b"incomplete\n")
+
+    def test_prune_preserves_a_closed_log_still_linked_to_a_stage(self) -> None:
+        source = self.write_log(
+            "v1-responses-closed--2026-11-24T120000-12345678.log",
+            b"ready\n", age_seconds=7_200,
+        )
+        stage = self.source / ".request-log-fixture.tmp"
+        os.link(source, stage)
+        self.assertEqual(self.archiver(prune=False).run().archived, 1)
+        self.back_up()
+        self.assertEqual(self.archiver(prune=True).run().pruned, 0)
+        self.assertEqual(source.read_bytes(), stage.read_bytes())
+
+    def test_prune_still_retires_verified_rotated_server_logs(self) -> None:
+        source = self.write_log(
+            "main-2026-11-24T12-00-00.000.log", b"rotation\n", age_seconds=7_200
+        )
+        self.assertEqual(self.archiver(prune=False).run().archived, 1)
+        self.back_up()
+        self.assertEqual(self.archiver(prune=True).run().pruned, 1)
+        self.assertFalse(source.exists())
 
     def test_existing_verified_archive_allows_later_prune(self) -> None:
         source = self.write_log(
-            "v1-responses-existing.log", b"same bytes\n", age_seconds=7_200
+            "v1-responses-existing-closed--2026-11-24T120000-12345678.log", b"same bytes\n", age_seconds=7_200
         )
 
         first = self.archiver(prune=False).run()
@@ -130,7 +166,7 @@ class LogArchiverTest(unittest.TestCase):
 
     def test_name_collision_preserves_both_versions_before_prune(self) -> None:
         source = self.write_log(
-            "v1-responses-collision.log", b"first version\n", age_seconds=7_200
+            "v1-responses-collision-closed--2026-11-24T120000-12345678.log", b"first version\n", age_seconds=7_200
         )
         self.archiver(prune=False).run()
         self.back_up()
@@ -159,11 +195,11 @@ class LogArchiverTest(unittest.TestCase):
         self.assertEqual(len(manifest_lines), 2)
 
     def test_prune_rearchives_a_damaged_copy_before_deleting_the_source(self) -> None:
-        source = self.write_log("indexed.log", b"original bytes\n", age_seconds=7_200)
+        source = self.write_log("indexed-closed--2026-11-24T120000-12345678.log", b"original bytes\n", age_seconds=7_200)
         self.assertEqual(self.archiver(prune=False).run().archived, 1)
         self.assertTrue(self.index.exists())
         self.back_up()
-        (copy,) = (self.archive / "requests").rglob("indexed.log")
+        (copy,) = (self.archive / "requests").rglob("indexed-closed--2026-11-24T120000-12345678.log")
         copy.write_bytes(b"damaged copy!!\n")
 
         result = self.archiver(prune=True).run()
@@ -171,7 +207,7 @@ class LogArchiverTest(unittest.TestCase):
         # The fresh copy is a new archive path that no backup part holds yet.
         self.assertEqual((result.archived, result.pruned, result.failures), (1, 0, 0))
         self.assertTrue(source.exists())
-        kept = {path.read_bytes() for path in (self.archive / "requests").rglob("indexed.log*")}
+        kept = {path.read_bytes() for path in (self.archive / "requests").rglob("indexed-closed--2026-11-24T120000-12345678.log*")}
         self.assertIn(b"original bytes\n", kept)
         self.back_up()
         self.assertEqual(self.archiver(prune=True).run().pruned, 1)
@@ -191,11 +227,11 @@ class LogArchiverTest(unittest.TestCase):
 
     def test_prune_waits_until_the_exact_copy_is_in_a_committed_backup_part(self) -> None:
         self.existing_archive()
-        source = self.write_log("pending.log", b"closed\n", age_seconds=7_200)
-        self.write_log("other.log", b"other\n", age_seconds=7_200)
+        source = self.write_log("pending-closed--2026-11-24T120000-12345678.log", b"closed\n", age_seconds=7_200)
+        self.write_log("other-closed--2026-11-24T120000-12345678.log", b"other\n", age_seconds=7_200)
         self.assertEqual(self.archiver(prune=False).run().archived, 2)
         relative = next(line.split("  ", 1)[1] for line in (self.archive / "SHA256SUMS").read_text().splitlines()
-                        if line.endswith("/pending.log"))
+                        if line.endswith("/pending-closed--2026-11-24T120000-12345678.log"))
         day = "-".join(relative.split("/")[1:4])
         cases = (
             ("no part", lambda: None),
@@ -227,7 +263,7 @@ class LogArchiverTest(unittest.TestCase):
 
     def test_prune_keeps_every_copy_when_the_backup_cannot_be_read(self) -> None:
         self.existing_archive()
-        source = self.write_log("guarded.log", b"closed\n", age_seconds=7_200)
+        source = self.write_log("guarded-closed--2026-11-24T120000-12345678.log", b"closed\n", age_seconds=7_200)
         self.archiver(prune=False).run()
         self.back_up()
         members = next(self.backup.glob("*.members"))
@@ -260,8 +296,8 @@ class LogArchiverTest(unittest.TestCase):
 
     def test_prune_flushes_the_archive_to_disk_before_deleting(self) -> None:
         self.existing_archive()
-        first = self.write_log("first.log", b"one\n", age_seconds=7_200)
-        second = self.write_log("second.log", b"two\n", age_seconds=7_200)
+        first = self.write_log("first-closed--2026-11-24T120000-12345678.log", b"one\n", age_seconds=7_200)
+        second = self.write_log("second-closed--2026-11-24T120000-12345678.log", b"two\n", age_seconds=7_200)
         self.archiver(prune=False).run()
         self.back_up()
         flushed = []
@@ -288,13 +324,13 @@ class LogArchiverTest(unittest.TestCase):
         self.assertGreater(last[self.archive], max(last[path] for path in copies))
         self.assertGreater(last[self.backup], max(last[path] for path in parts))
 
-        kept = self.write_log("kept.log", b"three\n", age_seconds=7_200)
+        kept = self.write_log("kept-closed--2026-11-24T120000-12345678.log", b"three\n", age_seconds=7_200)
         self.archiver(prune=False).run()
         self.back_up()
 
         # Only the Storage copy fails, so the check before hashing passes.
         def fail_on_the_copy(path: Path, *, strict: bool = False) -> None:
-            if path.name == "kept.log":
+            if path.name == "kept-closed--2026-11-24T120000-12345678.log":
                 raise OSError("device gone")
 
         with patch.object(archive_logs, "fsync_path", side_effect=fail_on_the_copy):
@@ -305,8 +341,8 @@ class LogArchiverTest(unittest.TestCase):
 
     def test_prune_keeps_every_copy_when_any_relied_on_part_cannot_be_flushed(self) -> None:
         self.existing_archive()
-        sources = [self.write_log("today.log", b"one\n", age_seconds=7_200),
-                   self.write_log("yesterday.log", b"two\n", age_seconds=7_200 + 86_400)]
+        sources = [self.write_log("today-closed--2026-11-24T120000-12345678.log", b"one\n", age_seconds=7_200),
+                   self.write_log("yesterday-closed--2026-11-24T120000-12345678.log", b"two\n", age_seconds=7_200 + 86_400)]
         self.archiver(prune=False).run()
         self.back_up()
         parts = sorted(self.backup.glob("*.tar.zst.age"))
@@ -325,7 +361,7 @@ class LogArchiverTest(unittest.TestCase):
 
     def test_prune_uses_f_fullfsync_and_keeps_the_copy_when_it_fails(self) -> None:
         self.existing_archive()
-        source = self.write_log("synced.log", b"closed\n", age_seconds=7_200)
+        source = self.write_log("synced-closed--2026-11-24T120000-12345678.log", b"closed\n", age_seconds=7_200)
         self.archiver(prune=False).run()
         self.back_up()
         opened: dict[int, Path] = {}
@@ -337,7 +373,7 @@ class LogArchiverTest(unittest.TestCase):
             return fd
 
         full = 0x33
-        (copy,) = (self.archive / "requests").rglob("synced.log")
+        (copy,) = (self.archive / "requests").rglob("synced-closed--2026-11-24T120000-12345678.log")
         for label, failing in (("failing", True), ("working", False)):
             with self.subTest(case=label):
                 calls = []
@@ -370,7 +406,7 @@ class LogArchiverTest(unittest.TestCase):
 
     def test_a_disk_refusing_f_fullfsync_keeps_waiting_logs_on_the_index(self) -> None:
         self.existing_archive()
-        source = self.write_log("unflushable.log", b"closed\n", age_seconds=7_200)
+        source = self.write_log("unflushable-closed--2026-11-24T120000-12345678.log", b"closed\n", age_seconds=7_200)
         self.archiver(prune=False).run()
         self.back_up()
 
@@ -391,7 +427,7 @@ class LogArchiverTest(unittest.TestCase):
 
     def test_prune_keeps_the_copy_when_its_backup_part_goes_before_removal(self) -> None:
         self.existing_archive()
-        source = self.write_log("vanishing.log", b"closed\n", age_seconds=7_200)
+        source = self.write_log("vanishing-closed--2026-11-24T120000-12345678.log", b"closed\n", age_seconds=7_200)
         self.archiver(prune=False).run()
         self.back_up()
         (cipher,) = self.backup.glob("*.tar.zst.age")
@@ -409,7 +445,7 @@ class LogArchiverTest(unittest.TestCase):
 
     def test_a_source_that_changes_before_removal_is_kept(self) -> None:
         self.existing_archive()
-        source = self.write_log("growing.log", b"closed\n", age_seconds=7_200)
+        source = self.write_log("growing-closed--2026-11-24T120000-12345678.log", b"closed\n", age_seconds=7_200)
         self.archiver(prune=False).run()
         self.back_up()
         real = LogArchiver._flush_archive
@@ -427,7 +463,7 @@ class LogArchiverTest(unittest.TestCase):
 
     def test_prune_keeps_every_copy_unless_the_backup_is_on_its_mounted_volume(self) -> None:
         self.existing_archive()
-        source = self.write_log("mounted.log", b"closed\n", age_seconds=7_200)
+        source = self.write_log("mounted-closed--2026-11-24T120000-12345678.log", b"closed\n", age_seconds=7_200)
         self.archiver(prune=False).run()
         self.back_up()
         innie = self.root / "backups"
@@ -454,8 +490,8 @@ class LogArchiverTest(unittest.TestCase):
 
     def test_prune_reads_every_committed_day(self) -> None:
         self.existing_archive()
-        sources = [self.write_log("today.log", b"one\n", age_seconds=7_200),
-                   self.write_log("yesterday.log", b"two\n", age_seconds=7_200 + 86_400)]
+        sources = [self.write_log("today-closed--2026-11-24T120000-12345678.log", b"one\n", age_seconds=7_200),
+                   self.write_log("yesterday-closed--2026-11-24T120000-12345678.log", b"two\n", age_seconds=7_200 + 86_400)]
         self.archiver(prune=False).run()
         self.back_up()
         self.assertEqual(len(list(self.backup.glob("*.sha256"))), 2)
@@ -662,7 +698,7 @@ class LogArchiverTest(unittest.TestCase):
         original = manifest.read_bytes()
         malformed = original + b"a" * 63 + b"  requests/partial.log"
         manifest.write_bytes(malformed)
-        source = self.write_log("new.log", b"new log\n", age_seconds=7_200)
+        source = self.write_log("new-closed--2026-11-24T120000-12345678.log", b"new log\n", age_seconds=7_200)
 
         for _ in range(2):
             with self.assertLogs(self.logger, level="ERROR") as logs:
@@ -676,14 +712,14 @@ class LogArchiverTest(unittest.TestCase):
         manifest.write_bytes(original)
         result = self.archiver(prune=False).run()
         self.assertEqual((result.archived, result.skipped_by_index, result.failures), (1, 1, 0))
-        self.assertTrue(manifest.read_bytes().endswith(b"/new.log\n"))
+        self.assertTrue(manifest.read_bytes().endswith(b"/new-closed--2026-11-24T120000-12345678.log\n"))
 
     def test_parseable_truncated_name_tail_requires_a_matching_archive_copy(self) -> None:
-        source = self.write_log("almost-complete.log", b"closed\n", age_seconds=7_200)
+        source = self.write_log("almost-complete-closed--2026-11-24T120000-12345678.log", b"closed\n", age_seconds=7_200)
         self.assertEqual(self.archiver(prune=False).run().archived, 1)
         manifest = self.archive / "SHA256SUMS"
         original = manifest.read_bytes()
-        self.assertTrue(original.endswith(b"/almost-complete.log\n"))
+        self.assertTrue(original.endswith(b"/almost-complete-closed--2026-11-24T120000-12345678.log\n"))
         truncated = original[:-2]
         manifest.write_bytes(truncated)
         copy = next((self.archive / "requests").rglob(source.name))
@@ -702,7 +738,7 @@ class LogArchiverTest(unittest.TestCase):
                 self.assertTrue(source.exists())
 
     def test_symlink_manifest_keeps_its_source_target_untouched(self) -> None:
-        source = self.write_log("keep.log", b"closed\n", age_seconds=7_200)
+        source = self.write_log("keep-closed--2026-11-24T120000-12345678.log", b"closed\n", age_seconds=7_200)
         self.archive.mkdir()
         manifest = self.archive / "SHA256SUMS"
         manifest.symlink_to(source)
@@ -714,7 +750,7 @@ class LogArchiverTest(unittest.TestCase):
         self.assertEqual(source.read_bytes(), b"closed\n")
 
     def test_manifest_symlink_created_after_initial_check_is_refused(self) -> None:
-        source = self.write_log("keep.log", b"closed\n", age_seconds=7_200)
+        source = self.write_log("keep-closed--2026-11-24T120000-12345678.log", b"closed\n", age_seconds=7_200)
         manifest = self.archive / "SHA256SUMS"
         open_file = os.open
 
@@ -739,7 +775,7 @@ class LogArchiverTest(unittest.TestCase):
                 shutil.rmtree(self.archive, ignore_errors=True)
                 self.index.unlink(missing_ok=True)
                 self.existing_archive()
-                source = self.write_log("swapped.log", b"closed\n", age_seconds=7_200)
+                source = self.write_log("swapped-closed--2026-11-24T120000-12345678.log", b"closed\n", age_seconds=7_200)
                 self.archiver(prune=False).run()
                 self.back_up()
                 manifest = self.archive / "SHA256SUMS"
@@ -761,7 +797,7 @@ class LogArchiverTest(unittest.TestCase):
                 self.assertEqual(source.read_bytes(), b"closed\n")
 
     def test_manifest_hard_link_created_before_append_is_refused(self) -> None:
-        source = self.write_log("keep.log", b"closed\n", age_seconds=7_200)
+        source = self.write_log("keep-closed--2026-11-24T120000-12345678.log", b"closed\n", age_seconds=7_200)
         manifest = self.archive / "SHA256SUMS"
         open_file = os.open
 
@@ -832,7 +868,7 @@ class LogArchiverTest(unittest.TestCase):
             with self.subTest(flags=flags, prune=prune):
                 if prune:
                     self.back_up()
-                source = self.write_log("keep.log", b"closed\n", age_seconds=7_200).resolve()
+                source = self.write_log("keep-closed--2026-11-24T120000-12345678.log", b"closed\n", age_seconds=7_200).resolve()
                 timestamp = time.time() - 7_200
                 os.utime(source, (timestamp, timestamp))
                 with (patch.dict(os.environ, env, clear=True),
