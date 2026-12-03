@@ -2,6 +2,7 @@ package logging
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -172,15 +173,19 @@ func (s *FileBodySource) WriteTo(w io.Writer) (int64, error) {
 		return 0, nil
 	}
 	var totalWritten int64
+	var missingErr error
 	paths := s.Paths()
 	wrote := false
 	for _, path := range paths {
 		file, errOpen := os.Open(path)
 		if errOpen != nil {
-			if os.IsNotExist(errOpen) {
+			if errors.Is(errOpen, os.ErrNotExist) {
+				if missingErr == nil {
+					missingErr = fmt.Errorf("open recorded request log part: %w", errOpen)
+				}
 				continue
 			}
-			return totalWritten, errOpen
+			return totalWritten, errors.Join(missingErr, errOpen)
 		}
 		if wrote {
 			n, errWrite := io.WriteString(w, "\n")
@@ -189,7 +194,7 @@ func (s *FileBodySource) WriteTo(w io.Writer) (int64, error) {
 				if errClose := file.Close(); errClose != nil {
 					log.WithError(errClose).Warn("failed to close log part file")
 				}
-				return totalWritten, errWrite
+				return totalWritten, errors.Join(missingErr, errWrite)
 			}
 		}
 		n, errCopy := io.Copy(w, file)
@@ -201,20 +206,18 @@ func (s *FileBodySource) WriteTo(w io.Writer) (int64, error) {
 			}
 		}
 		if errCopy != nil {
-			return totalWritten, errCopy
+			return totalWritten, errors.Join(missingErr, errCopy)
 		}
 		wrote = true
 	}
-	return totalWritten, nil
+	return totalWritten, missingErr
 }
 
 // Bytes merges all ordered parts into memory.
 func (s *FileBodySource) Bytes() ([]byte, error) {
 	var buf bytes.Buffer
-	if _, errWrite := s.WriteTo(&buf); errWrite != nil {
-		return nil, errWrite
-	}
-	return buf.Bytes(), nil
+	_, errWrite := s.WriteTo(&buf)
+	return buf.Bytes(), errWrite
 }
 
 // Cleanup removes all temp detail parts and their directory.

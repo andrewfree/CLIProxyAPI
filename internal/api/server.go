@@ -68,8 +68,9 @@ type Server struct {
 	accessManager *sdkaccess.Manager
 
 	// requestLogger is the request logger instance for dynamic configuration updates.
-	requestLogger logging.RequestLogger
-	loggerToggle  func(bool)
+	requestLogger      logging.RequestLogger
+	loggerToggle       func(bool)
+	requestLogFailures atomic.Uint64
 
 	// configFilePath is the absolute path to the YAML config file for persistence.
 	configFilePath string
@@ -184,7 +185,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 			requestLogger = optionState.requestLoggerFactory(cfg, configFilePath)
 		}
 		if requestLogger != nil {
-			engine.Use(middleware.RequestLoggingMiddleware(requestLogger))
+			engine.Use(middleware.RequestLoggingMiddlewareWithFailureCount(requestLogger, &s.requestLogFailures))
 			if setter, ok := requestLogger.(interface{ SetEnabled(bool) }); ok {
 				toggle = setter.SetEnabled
 			}
@@ -411,10 +412,10 @@ func (s *Server) Start() error {
 	}
 }
 
-// Stop closes listeners and immediately shuts down the API server without waiting for active connections.
+// Stop drains HTTP handlers before closing the API server, with a short grace period for shutdown.
 //
 // Parameters:
-//   - ctx: Context passed for compatibility.
+//   - ctx: The shutdown context. An expired context requests immediate closure.
 //
 // Returns:
 //   - error: An error if the server fails to stop
@@ -444,10 +445,19 @@ func (s *Server) Stop(ctx context.Context) error {
 		}
 	}
 
-	// Close the HTTP server immediately without graceful draining.
 	var errCloseServer error
 	if s.server != nil {
-		errCloseServer = s.server.Close()
+		if ctx != nil && ctx.Err() == nil {
+			drainCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			errDrain := s.server.Shutdown(drainCtx)
+			cancel()
+			if errDrain != nil {
+				log.WithError(errDrain).Warn("HTTP shutdown drain did not finish; closing active connections")
+				errCloseServer = s.server.Close()
+			}
+		} else {
+			errCloseServer = s.server.Close()
+		}
 		if errors.Is(errCloseServer, http.ErrServerClosed) || errors.Is(errCloseServer, net.ErrClosed) {
 			errCloseServer = nil
 		}

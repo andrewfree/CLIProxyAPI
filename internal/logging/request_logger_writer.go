@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	log "github.com/sirupsen/logrus"
@@ -62,8 +65,12 @@ func (l *FileRequestLogger) LogRequestWithOptionsAndAllSources(url, method strin
 	return l.logRequestWithSources(url, method, requestHeaders, body, statusCode, responseHeaders, response, websocketTimeline, websocketTimelineSource, apiRequest, apiRequestSource, apiResponse, apiResponseSource, apiWebsocketTimeline, apiWebsocketTimelineSource, apiResponseErrors, force, requestID, requestTimestamp, apiResponseTimestamp)
 }
 
-func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHeaders map[string][]string, body []byte, statusCode int, responseHeaders map[string][]string, response, websocketTimeline []byte, websocketTimelineSource *FileBodySource, apiRequest []byte, apiRequestSource *FileBodySource, apiResponse []byte, apiResponseSource *FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *FileBodySource, apiResponseErrors []*interfaces.ErrorMessage, force bool, requestID string, requestTimestamp, apiResponseTimestamp time.Time) error {
-	defer cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
+func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHeaders map[string][]string, body []byte, statusCode int, responseHeaders map[string][]string, response, websocketTimeline []byte, websocketTimelineSource *FileBodySource, apiRequest []byte, apiRequestSource *FileBodySource, apiResponse []byte, apiResponseSource *FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *FileBodySource, apiResponseErrors []*interfaces.ErrorMessage, force bool, requestID string, requestTimestamp, apiResponseTimestamp time.Time) (logErr error) {
+	defer func() {
+		if logErr == nil {
+			cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
+		}
+	}()
 
 	if !l.enabled && !force {
 		return nil
@@ -116,16 +123,24 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 		filename = l.generateErrorFilename(url, requestID)
 	}
 
-	requestBodyPath, errTemp := l.writeRequestBodyTempFile(body)
+	requestBodyPath, errTemp := l.writeRequestBodyTempFile(body, requestCaptureID(requestID))
 	if errTemp != nil {
 		log.WithError(errTemp).Warn("failed to create request body temp file, falling back to direct write")
 	}
 	if requestBodyPath != "" {
 		defer func() {
+			if logErr != nil {
+				log.WithField("spool", requestBodyPath).Warn("preserved request body after log publication failure")
+				return
+			}
 			if errRemove := os.Remove(requestBodyPath); errRemove != nil {
 				log.WithError(errRemove).Warn("failed to remove request body temp file")
 			}
 		}()
+	}
+	bodyPath := requestBodyPath
+	if errTemp != nil {
+		bodyPath = ""
 	}
 
 	responseToWrite, decompressErr := l.decompressResponse(responseHeaders, response)
@@ -141,7 +156,7 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 			method,
 			requestHeaders,
 			body,
-			requestBodyPath,
+			bodyPath,
 			websocketTimeline,
 			websocketTimelineSource,
 			apiRequest,
@@ -211,15 +226,15 @@ func (l *FileRequestLogger) LogStreamingRequest(url, method string, headers map[
 		requestHeaders[key] = headerValues
 	}
 
-	requestBodyPath, errTemp := l.writeRequestBodyTempFile(body)
+	captureID := requestCaptureID(requestID)
+	requestBodyPath, errTemp := l.writeRequestBodyTempFile(body, captureID)
 	if errTemp != nil {
-		return nil, fmt.Errorf("failed to create request body temp file: %w", errTemp)
+		return nil, fmt.Errorf("failed to stage stream request body at %q: %w", requestBodyPath, errTemp)
 	}
 
-	responseBodyFile, errCreate := os.CreateTemp(l.logsDir, "response-body-*.tmp")
+	responseBodyFile, errCreate := os.CreateTemp(l.logsDir, "response-body-"+captureID+"-*.tmp")
 	if errCreate != nil {
-		_ = os.Remove(requestBodyPath)
-		return nil, fmt.Errorf("failed to create response body temp file: %w", errCreate)
+		return nil, fmt.Errorf("failed to stage stream response body; kept %s: %w", requestBodyPath, errCreate)
 	}
 	responseBodyPath := responseBodyFile.Name()
 
@@ -283,7 +298,7 @@ func (l *FileRequestLogger) generateFilename(url string, requestID ...string) st
 	}
 
 	// Sanitize path for filename
-	sanitized := l.sanitizeForFilename(path)
+	sanitized := strings.ToValidUTF8(l.sanitizeForFilename(path), "_")
 
 	// Add timestamp
 	timestamp := time.Now().Format("2006-01-02T150405")
@@ -300,64 +315,24 @@ func (l *FileRequestLogger) generateFilename(url string, requestID ...string) st
 	// Defense in depth: the sanitizer already removes both separators, but the
 	// final component must never be able to climb out of the log directory.
 	// The request-path sanitizer collapses double hyphens. It cannot generate this marker.
-	name := fmt.Sprintf("%s-closed--%s-%s.log", sanitized, timestamp, idPart)
+	suffix := fmt.Sprintf("%s%s-%s.log", closedLogMarker, timestamp, idPart)
+	// Leave room for an incomplete/error prefix, the largest collision suffix and archive compression.
+	const nameReserve = len("incomplete-error-") + len("_1000.gz") + archiveCollisionSuffixBytes
+	name := shortenLogComponent(sanitized, maxLogComponentBytes-nameReserve-len(suffix)) + suffix
 	return filepath.Base(name)
 }
 
-// writeClosedRequestLog publishes a complete file only after its writer has closed it.
-func writeClosedRequestLog(dir, filename string, writeLog func(*os.File) error) (string, error) {
-	if filename == "" || filename == "." || filename == ".." || strings.ContainsAny(filename, "/\\") || strings.Contains(filename, "..") || filepath.Base(filename) != filename {
-		return "", fmt.Errorf("invalid log filename: %q", filename)
+func shortenLogComponent(name string, limit int) string {
+	if len(name) <= limit {
+		return name
 	}
-
-	staged := filepath.Join(dir, ".request-log-"+rand.Text()+".tmp")
-	file, errOpen := os.OpenFile(staged, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
-	if errOpen != nil {
-		return "", fmt.Errorf("failed to stage request log: %w", errOpen)
+	digest := sha256.Sum256([]byte(name))
+	tag := fmt.Sprintf("-%x", digest[:6])
+	end := limit - len(tag)
+	for end > 0 && !utf8.RuneStart(name[end]) {
+		end--
 	}
-	removeStaged := true
-	defer func() {
-		_ = file.Close()
-		if removeStaged {
-			if errRemove := os.Remove(staged); errRemove != nil && !os.IsNotExist(errRemove) {
-				log.WithError(errRemove).Warn("failed to remove staged request log")
-			}
-		}
-	}()
-	writeErr := writeLog(file)
-	closeErr := file.Close()
-	if writeErr != nil {
-		return "", fmt.Errorf("failed to write request log: %w", writeErr)
-	}
-	if closeErr != nil {
-		return "", fmt.Errorf("failed to close request log: %w", closeErr)
-	}
-	// Keep the completed staging file if the filesystem cannot publish it.
-	removeStaged = false
-
-	ext := filepath.Ext(filename)
-	base := strings.TrimSuffix(filename, ext)
-	prefix, idPart := base, ""
-	if idx := strings.LastIndex(base, "-"); idx > 0 {
-		prefix, idPart = base[:idx], base[idx+1:]
-	}
-	for seq := 0; seq <= 1000; seq++ {
-		candidateName := filename
-		if seq != 0 {
-			candidateName = fmt.Sprintf("%s_%d-%s%s", prefix, seq, idPart, ext)
-		}
-		candidatePath := filepath.Join(dir, candidateName)
-		// Link publishes without replacing an existing request log with a colliding ID.
-		errLink := os.Link(staged, candidatePath)
-		if errLink == nil {
-			removeStaged = true
-			return candidatePath, nil
-		}
-		if !os.IsExist(errLink) {
-			return "", fmt.Errorf("failed to publish closed request log: %w", errLink)
-		}
-	}
-	return "", fmt.Errorf("too many conflicting log files for %s", filename)
+	return name[:end] + tag
 }
 
 // sanitizeForFilename replaces characters that are not safe for filenames.
@@ -451,21 +426,21 @@ func (l *FileRequestLogger) cleanupOldErrorLogs() error {
 	return nil
 }
 
-func (l *FileRequestLogger) writeRequestBodyTempFile(body []byte) (string, error) {
-	tmpFile, errCreate := os.CreateTemp(l.logsDir, "request-body-*.tmp")
+func requestCaptureID(requestID string) string {
+	random := rand.Text()
+	id := ShortRequestID(requestID)
+	if id == "" {
+		return random
+	}
+	return sanitizeTempPrefix(id) + "-" + random
+}
+
+func (l *FileRequestLogger) writeRequestBodyTempFile(body []byte, captureID string) (string, error) {
+	tmpFile, errCreate := os.CreateTemp(l.logsDir, "request-body-"+captureID+"-*.tmp")
 	if errCreate != nil {
 		return "", errCreate
 	}
-	tmpPath := tmpFile.Name()
-
-	if _, errCopy := io.Copy(tmpFile, bytes.NewReader(body)); errCopy != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-		return "", errCopy
-	}
-	if errClose := tmpFile.Close(); errClose != nil {
-		_ = os.Remove(tmpPath)
-		return "", errClose
-	}
-	return tmpPath, nil
+	_, errCopy := io.Copy(tmpFile, bytes.NewReader(body))
+	closeErr := tmpFile.Close()
+	return tmpFile.Name(), errors.Join(errCopy, closeErr)
 }

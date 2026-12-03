@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -33,6 +34,11 @@ const (
 // and uses the provided RequestLogger to record this data. When full request logging is disabled,
 // large and unknown-size bodies are spooled to disk and retained only for error logs.
 func RequestLoggingMiddleware(logger logging.RequestLogger) gin.HandlerFunc {
+	return RequestLoggingMiddlewareWithFailureCount(logger, nil)
+}
+
+// RequestLoggingMiddlewareWithFailureCount records failures for the server's health status.
+func RequestLoggingMiddlewareWithFailureCount(logger logging.RequestLogger, failures *atomic.Uint64) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if logger == nil {
 			c.Next()
@@ -105,9 +111,17 @@ func RequestLoggingMiddleware(logger logging.RequestLogger) gin.HandlerFunc {
 					}
 				}
 			}
+			if recovered != nil || c.Request.Context().Err() != nil {
+				wrapper.markStreamLogIncomplete()
+			}
 			if errFinalize := wrapper.Finalize(c); errFinalize != nil {
-				// Log error but don't interrupt the response
-				// In a real implementation, you might want to use a proper logger here
+				if failures != nil {
+					failures.Add(1)
+				}
+				log.WithError(errFinalize).WithFields(log.Fields{
+					"request_id":  requestInfo.RequestID,
+					"http_status": wrapper.Status(),
+				}).Warn("failed to finalize request log")
 			}
 			if recovered != nil {
 				panic(recovered)

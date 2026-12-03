@@ -2,6 +2,9 @@ package logging
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -57,6 +60,8 @@ type FileStreamingLogWriter struct {
 
 	// statusWritten indicates whether a non-zero status was recorded.
 	statusWritten bool
+
+	incomplete bool
 
 	// responseHeaders stores the response headers.
 	responseHeaders map[string][]string
@@ -226,26 +231,38 @@ func (w *FileStreamingLogWriter) Close() error {
 		w.chunkChan = nil
 	}
 
+	var spoolErr error
 	select {
-	case errWrite := <-w.errorChan:
-		w.cleanupTempFiles()
-		return errWrite
+	case spoolErr = <-w.errorChan:
 	default:
 	}
-
 	if w.logFilename == "" {
 		w.cleanupTempFiles()
-		return nil
+		return spoolErr
 	}
 	if w.responseStatus >= http.StatusBadRequest && w.responseStatus != 499 && !strings.HasPrefix(w.logFilename, "error-") {
 		w.logFilename = "error-" + w.logFilename
 	}
 
-	_, errPublish := writeClosedRequestLog(w.logsDir, w.logFilename, func(logFile *os.File) error {
+	filename := w.logFilename
+	chunks, _ := w.drops.Counts()
+	if spoolErr != nil || chunks > 0 || w.incomplete {
+		filename = incompleteLogName(filename)
+	}
+	path, errPublish := writeClosedRequestLog(w.logsDir, filename, func(logFile *os.File) error {
 		return w.writeFinalLog(logFile)
 	})
+	if errPublish != nil || spoolErr != nil {
+		return fmt.Errorf("request log publication failed; request spool %q, response spool %q, output %q: %w",
+			w.requestBodyPath, w.responseBodyPath, path, errors.Join(spoolErr, errPublish))
+	}
 	w.cleanupTempFiles()
-	return errPublish
+	return nil
+}
+
+// MarkIncomplete keeps an interrupted response out of the closed-log namespace.
+func (w *FileStreamingLogWriter) MarkIncomplete() {
+	w.incomplete = true
 }
 
 // Discard stops the streaming writer and removes temporary files without creating a final log file.
@@ -266,7 +283,11 @@ func (w *FileStreamingLogWriter) asyncWriter() {
 		if w.responseBodyFile == nil {
 			continue
 		}
-		if _, errWrite := w.responseBodyFile.Write(chunk); errWrite != nil {
+		written, errWrite := w.responseBodyFile.Write(chunk)
+		if errWrite == nil && written != len(chunk) {
+			errWrite = io.ErrShortWrite
+		}
+		if errWrite != nil {
 			select {
 			case w.errorChan <- errWrite:
 			default:
@@ -322,6 +343,11 @@ func (w *FileStreamingLogWriter) writeFinalLog(logFile *os.File) error {
 
 	if errWrite := writeResponseSection(logFile, w.responseStatus, w.statusWritten, w.responseHeaders, responseBodyFile, nil, false); errWrite != nil {
 		return errWrite
+	}
+	if w.incomplete {
+		if _, errWrite := io.WriteString(logFile, "\n[RESPONSE STREAM INTERRUPTED]\n"); errWrite != nil {
+			return errWrite
+		}
 	}
 	return w.drops.writeMarker(logFile)
 }

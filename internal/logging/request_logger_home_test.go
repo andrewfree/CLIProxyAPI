@@ -61,11 +61,11 @@ func TestFileBodySource_RecreatesPartDirAfterManualCleanup(t *testing.T) {
 	}
 
 	raw, errBytes := source.Bytes()
-	if errBytes != nil {
-		t.Fatalf("Bytes after cleanup: %v", errBytes)
+	if !errors.Is(errBytes, os.ErrNotExist) {
+		t.Fatalf("Bytes after cleanup = %v, want a missing recorded part", errBytes)
 	}
 	if bytes.Contains(raw, []byte("before manual cleanup")) {
-		t.Fatalf("expected manually removed part to be skipped, got %q", string(raw))
+		t.Fatalf("expected only surviving parts, got %q", string(raw))
 	}
 	if !bytes.Contains(raw, []byte("after manual cleanup")) {
 		t.Fatalf("expected recreated part content, got %q", string(raw))
