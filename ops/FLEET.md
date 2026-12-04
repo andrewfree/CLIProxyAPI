@@ -275,7 +275,11 @@ bundle when it changed and use the watchdog-only block above for watchdog
 plist changes. When the archive plist passes exactly one of `--archive-only`
 or `--prune` and names the current archive root, use [Install the archive plist from the active bundle](README.md#install-the-archive-plist-from-the-active-bundle)
 to resume it. That block verifies the already shipped release against `commit`
-and installs from it. LaunchAgents are installed as copies. Reinstall the
+and installs from it. Before installing with `--prune`, confirm Andrew's
+activation approval, that Storage and Innie enforce file ownership, and that
+both CLIProxy roots belong to `rever` with mode `0700`. The
+[backup runbook](README.md#encrypted-backup-of-the-archive) explains the local
+trust required for its unsigned receipts. LaunchAgents are installed as copies. Reinstall the
 monitor's plist with the block in
 [Install or resume on the Mac](#install-or-resume-on-the-mac) when
 `ops/com.rever.cliproxy-fleet-monitor.plist` changed. P0 reports

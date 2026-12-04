@@ -627,15 +627,18 @@ Mac copy only after all of these hold:
 An eligible closed log stays on the Mac until the backup has packed it and
 an operator has verified that part with the recovery key. Packing happens at
 04:30 after the log's UTC day and the following day have ended, about 1.5 to
-2.5 days. Verification and the next prune pass can add time. A log that waits is checked
-through the index, so it is not hashed again every five minutes. Before it
-hashes any log it could remove, a run flushes the Storage archive and the Innie
+2.5 days. Verification and the next prune pass can add time. The scheduled
+pass selects one part before rereading the Mac and Storage copies. Unchanged
+logs waiting for other parts continue through the archive index. Before
+rehashing the selected logs, a run flushes the Storage archive and the Innie
 backup folder once. If either disk refuses `F_FULLFSYNC`, every log goes
-through the index and nothing is removed. Files that reach a day after its first
-backup part wait for the next part.
+through the index and nothing is removed. Files that reach a day after its
+first backup part wait for the next part.
 
 Each scheduled pass reads at most one eligible ciphertext and remembers its
-position for the next pass, including after a failed part. A staged source
+position for the next pass, including after a failed part. If the cursor cannot
+be saved, the job reports a failure and uses the current five-minute timer
+interval to select one part. A staged source
 with multiple links does not trigger a read. A damaged part can delay its own
 logs, while later passes continue with independent eligible parts. A single
 large part can still take longer than the five-minute timer. Its bytes are
@@ -694,8 +697,10 @@ CLIPROXY_ROOT="$PWD" /opt/homebrew/bin/python3 /Users/rever/cliproxy-live/ops/ar
   test -f ops/runtime/archive-prune.hold
 ```
 
-The hold has no time limit. After the drill and with approval, run the same
-command with `--resume-prune --verbose` and confirm the hold file is gone.
+The hold has no time limit. After the drill and with approval, confirm
+ownership is enabled on both volumes and both CLIProxy roots belong to
+`rever` with mode `0700`. Then run the same command with
+`--resume-prune --verbose` and confirm the hold file is gone.
 Keep the sweeper archive-only. The Storage job owns source retirement under
 the two-copy rule. Before ongoing sweeper use, verify it can complete ingest
 without relying on Mac files already eligible for Storage pruning.
@@ -709,11 +714,18 @@ without relying on Mac files already eligible for Storage pruning.
 - **Lock and logs.** The lock file `.backup.lock` lives in the backup folder, so runs from any checkout exclude each other. Runs log to `ops/runtime/log-backup.log` under the instance root. A successful backup run writes `ops/runtime/log-backup-last-success`.
 
 Check every ciphertext against its `.sha256` without a key, or decrypt and
-check every member with the private key. `--verify` writes an immutable
+check every member with the designated recovery key. `--verify` publishes a
 `.verified.json` receipt after a successful decrypt and hash comparison.
 The receipt records the part name, the ciphertext hash and every recovered
 member's path and hash. Older `.verified` files are retained as audit history.
 Neither the scheduled backup job nor the prune job uses the private key.
+
+Receipts protect against backup bugs and accidental corruption. They are
+unsigned and trust the local `rever` account. A process running as `rever` or
+root can forge a receipt or alter the archive files. The Mac requires ownership
+enforcement on both Storage and Innie and `rever`-owned CLIProxy archive and
+backup roots with mode `0700` before prune is resumed. Prune stays off until the
+reviewed release is installed and Andrew approves its activation.
 
 ```sh
 python3 ops/backup_log_archive.py --check --verbose
@@ -721,11 +733,18 @@ python3 ops/backup_log_archive.py --verify --identity <age identity file> --verb
 ```
 
 Use `--day YYYY-MM-DD` to limit verification to a closed UTC day. Both health
-commands report known publications with missing markers or companions. A
-damaged part is reported as recovered only after other intact restore-verified
-parts cover every path and hash in its original restore receipt. When the
-original receipt is unavailable, the health check keeps reporting the part
-for investigation.
+commands report known publications with missing markers or companions. Storage
+keeps a restore inventory alongside the archive so both commands can also
+detect an entire verified part missing from Innie. Verify surviving older
+parts to seed this inventory. Parts already missing before the inventory was
+created require a separate records check. A damaged part is reported as
+recovered only after other intact restore-verified parts cover every path and
+hash in its original receipt. When neither copy of that receipt is readable,
+the health check keeps reporting the part for investigation.
+
+The nightly job caches a ciphertext file's identity after verifying a changed
+file, so a byte-identical restore needs only one fresh read for deduplication.
+Prune still hashes the selected ciphertext afresh.
 
 **Restore a file.** Find its part, then decrypt and extract only that path:
 
@@ -742,8 +761,8 @@ job can repack available members when companions are missing or a modified
 part fails its recorded checks. To explicitly repack a known damaged part,
 run `python3 ops/backup_log_archive.py --repack-part YYYY-MM-DD.partNN` with
 the same public recipient the backup job uses. A verified part supplies its
-exact member list. An older part without a restore receipt falls back to
-the Storage manifest for that UTC day, and its original damage stays visible
+exact member list. A missing or unreadable receipt falls back to the Storage
+manifest for that UTC day, and its original damage stays visible
 for investigation. The command writes a new part under a new number. Verify
 that part with the recovery key before relying on it.
 
