@@ -370,13 +370,17 @@ func (w *ResponseWriterWrapper) drainStreamingChunks() {
 // For streaming responses, it closes the chunk channel and the stream writer.
 // For non-streaming responses, it logs the complete request and response details,
 // including any API-specific request/response data stored in the Gin context.
-func (w *ResponseWriterWrapper) Finalize(c *gin.Context) error {
+func (w *ResponseWriterWrapper) Finalize(c *gin.Context) (finalizeErr error) {
 	if w == nil || w.finalized {
 		return nil
 	}
 	w.finalized = true
 	if w.requestInfo != nil && w.requestInfo.deferredBodyCapture != nil {
-		defer w.requestInfo.deferredBodyCapture.Cleanup()
+		defer func() {
+			if finalizeErr == nil {
+				w.requestInfo.deferredBodyCapture.Cleanup()
+			}
+		}()
 	}
 	defer w.closeDeferredAPICapture(c)
 	if w.logger == nil {
@@ -411,10 +415,13 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) error {
 	apiRequestSource := w.extractAPIRequestSource(c)
 	apiResponseSource := w.extractAPIResponseSource(c)
 	apiWebsocketTimelineSource := w.extractAPIWebsocketTimelineSource(c)
+	defer func() {
+		if finalizeErr == nil {
+			cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
+		}
+	}()
 	if (!w.logger.IsEnabled() && !forceLog) || (!w.panicked && isUnroutedNotFound(c, finalStatusCode, slicesAPIResponseError)) {
-		errDiscard := w.discardStreamingLogWriter()
-		cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
-		return errDiscard
+		return w.discardStreamingLogWriter()
 	}
 
 	if w.isStreaming && w.streamWriter != nil {
@@ -450,13 +457,11 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) error {
 			var errMerge error
 			apiRequest, errMerge = mergeFileBodySource(apiRequest, apiRequestSource)
 			if errMerge != nil {
-				cleanupFileBodySources(websocketTimelineSource, apiResponseSource, apiWebsocketTimelineSource)
-				return errMerge
+				return w.finishIncompleteStreamLog(errMerge)
 			}
 			apiResponse, errMerge = mergeFileBodySource(apiResponse, apiResponseSource)
 			if errMerge != nil {
-				cleanupFileBodySources(websocketTimelineSource, apiWebsocketTimelineSource)
-				return errMerge
+				return w.finishIncompleteStreamLog(errMerge)
 			}
 			if len(apiRequest) > 0 {
 				_ = w.streamWriter.WriteAPIRequest(apiRequest)
@@ -469,8 +474,7 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) error {
 		var errMerge error
 		apiWebsocketTimeline, errMerge = mergeFileBodySource(apiWebsocketTimeline, apiWebsocketTimelineSource)
 		if errMerge != nil {
-			cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource)
-			return errMerge
+			return w.finishIncompleteStreamLog(errMerge)
 		}
 		if len(apiWebsocketTimeline) > 0 {
 			_ = w.streamWriter.WriteAPIWebsocketTimeline(apiWebsocketTimeline)
@@ -483,11 +487,9 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) error {
 		}
 		if err := w.streamWriter.Close(); err != nil {
 			w.streamWriter = nil
-			cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource)
 			return err
 		}
 		w.streamWriter = nil
-		cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource)
 		return nil
 	}
 
@@ -502,6 +504,19 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) error {
 		}
 	}
 	return w.logRequest(w.extractRequestBody(c), finalStatusCode, w.cloneHeaders(), w.extractResponseBody(c), w.extractWebsocketTimeline(c), websocketTimelineSource, apiRequest, apiRequestSource, apiResponse, apiResponseSource, w.extractAPIWebsocketTimeline(c), apiWebsocketTimelineSource, w.extractAPIResponseTimestamp(c), slicesAPIResponseError, forceLog)
+}
+
+func (w *ResponseWriterWrapper) finishIncompleteStreamLog(err error) error {
+	w.markStreamLogIncomplete()
+	errClose := w.streamWriter.Close()
+	w.streamWriter = nil
+	return errors.Join(err, errClose)
+}
+
+func (w *ResponseWriterWrapper) markStreamLogIncomplete() {
+	if writer, ok := w.streamWriter.(interface{ MarkIncomplete() }); ok {
+		writer.MarkIncomplete()
+	}
 }
 
 func (w *ResponseWriterWrapper) cloneHeaders() map[string][]string {
@@ -732,7 +747,6 @@ func extractBodyOverride(c *gin.Context, key string) []byte {
 
 func (w *ResponseWriterWrapper) logRequest(requestBody []byte, statusCode int, headers map[string][]string, body, websocketTimeline []byte, websocketTimelineSource *logging.FileBodySource, apiRequestBody []byte, apiRequestSource *logging.FileBodySource, apiResponseBody []byte, apiResponseSource *logging.FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *logging.FileBodySource, apiResponseTimestamp time.Time, apiResponseErrors []*interfaces.ErrorMessage, forceLog bool) error {
 	if w.requestInfo == nil {
-		cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
 		return nil
 	}
 
@@ -769,12 +783,10 @@ func (w *ResponseWriterWrapper) logRequest(requestBody []byte, statusCode int, h
 		var errMerge error
 		apiRequestBody, errMerge = mergeFileBodySource(apiRequestBody, apiRequestSource)
 		if errMerge != nil {
-			cleanupFileBodySources(websocketTimelineSource, apiResponseSource, apiWebsocketTimelineSource)
 			return errMerge
 		}
 		apiResponseBody, errMerge = mergeFileBodySource(apiResponseBody, apiResponseSource)
 		if errMerge != nil {
-			cleanupFileBodySources(websocketTimelineSource, apiWebsocketTimelineSource)
 			return errMerge
 		}
 		return loggerWithSources.LogRequestWithOptionsAndSources(
@@ -802,17 +814,14 @@ func (w *ResponseWriterWrapper) logRequest(requestBody []byte, statusCode int, h
 	var errMerge error
 	websocketTimeline, errMerge = mergeFileBodySource(websocketTimeline, websocketTimelineSource)
 	if errMerge != nil {
-		cleanupFileBodySources(apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
 		return errMerge
 	}
 	apiRequestBody, errMerge = mergeFileBodySource(apiRequestBody, apiRequestSource)
 	if errMerge != nil {
-		cleanupFileBodySources(apiResponseSource, apiWebsocketTimelineSource)
 		return errMerge
 	}
 	apiResponseBody, errMerge = mergeFileBodySource(apiResponseBody, apiResponseSource)
 	if errMerge != nil {
-		cleanupFileBodySources(apiWebsocketTimelineSource)
 		return errMerge
 	}
 	apiWebsocketTimeline, errMerge = mergeFileBodySource(apiWebsocketTimeline, apiWebsocketTimelineSource)
@@ -866,7 +875,6 @@ func mergeFileBodySource(payload []byte, source *logging.FileBodySource) ([]byte
 	if source == nil {
 		return payload, nil
 	}
-	defer cleanupFileBodySources(source)
 	if !source.HasPayload() {
 		return payload, nil
 	}

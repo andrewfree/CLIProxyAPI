@@ -140,7 +140,7 @@ func TestFileStreamingLogMarksSpoolQueueDrops(t *testing.T) {
 
 	writer := &FileStreamingLogWriter{
 		logsDir:          dir,
-		logFilename:      "stream.log",
+		logFilename:      "stream-closed--2026-11-24T120000-12345678.log",
 		responseBodyPath: body.Name(),
 		responseBodyFile: body,
 		chunkChan:        make(chan []byte, 1),
@@ -158,7 +158,9 @@ func TestFileStreamingLogMarksSpoolQueueDrops(t *testing.T) {
 		t.Fatal(errClose)
 	}
 
-	raw, errRead := os.ReadFile(filepath.Join(dir, "stream.log"))
+	assertOnlyIncompleteLog(t, dir, "data: retained")
+	files, _ := filepath.Glob(filepath.Join(dir, "incomplete-*.log"))
+	raw, errRead := os.ReadFile(files[0])
 	if errRead != nil {
 		t.Fatal(errRead)
 	}
@@ -195,5 +197,96 @@ func assertStreamLogDropMarker(t *testing.T, logBody, retained, marker string) {
 	_, response, found := strings.Cut(logBody, "=== RESPONSE ===\n")
 	if !found || !strings.HasSuffix(response, retained+"\n"+marker+"\n") || strings.Count(logBody, marker) != 1 {
 		t.Fatalf("request log missing a single response trailer %q: %q", marker, logBody)
+	}
+}
+
+func TestStreamingPublishFailureKeepsRequestAndResponseSpools(t *testing.T) {
+	dir := t.TempDir()
+	logger := NewFileRequestLogger(true, dir, "", 0)
+	stream, err := logger.LogStreamingRequest("/v1/responses", "POST", nil, []byte("request spool fixture"), "12345678")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := stream.(*FileStreamingLogWriter)
+	requestPath, responsePath := writer.requestBodyPath, writer.responseBodyPath
+	source, err := logger.NewFileBodySource("fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = source.AppendPart([]byte("upstream spool fixture")); err != nil {
+		t.Fatal(err)
+	}
+	if err = writer.WriteAPIRequestSource(source); err != nil {
+		t.Fatal(err)
+	}
+	if err = writer.WriteStatus(200, nil); err != nil {
+		t.Fatal(err)
+	}
+	writer.WriteChunkAsync([]byte("response spool fixture"))
+	if err = os.Rename(source.Paths()[0], source.Paths()[0]+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	errClose := writer.Close()
+	for name, expected := range map[string]string{
+		requestPath: "request spool fixture", responsePath: "response spool fixture",
+	} {
+		if data, errRead := os.ReadFile(name); errRead != nil || string(data) != expected {
+			t.Errorf("spool %s = %q, %v; want %q", name, data, errRead, expected)
+		}
+	}
+	if errClose == nil {
+		t.Fatal("missing registered upstream part did not fail finalization")
+	}
+	assertOnlyIncompleteLog(t, dir, "request spool fixture")
+}
+
+func TestStreamingSpoolWriteFailureKeepsCapturedBytes(t *testing.T) {
+	dir := t.TempDir()
+	body, err := os.CreateTemp(dir, "response-body-*.tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyPath := body.Name()
+	if _, err = body.WriteString("spooled before write failure"); err != nil {
+		t.Fatal(err)
+	}
+	if err = body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writer := &FileStreamingLogWriter{
+		logsDir: dir, logFilename: "v1-responses-closed--2026-11-24T120000-12345678.log",
+		responseBodyPath: bodyPath, responseBodyFile: body,
+		chunkChan: make(chan []byte, 1), closeChan: make(chan struct{}), errorChan: make(chan error, 1),
+	}
+	writer.WriteChunkAsync([]byte("write to closed descriptor"))
+	go writer.asyncWriter()
+	if err = writer.Close(); err == nil {
+		t.Fatal("close did not report spool failure")
+	}
+	if data, errRead := os.ReadFile(bodyPath); errRead != nil || string(data) != "spooled before write failure" {
+		t.Fatalf("spool = %q, %v", data, errRead)
+	}
+	assertOnlyIncompleteLog(t, dir, "spooled before write failure")
+}
+
+func TestStreamingErrorLogCompletesUnderTheMarkedName(t *testing.T) {
+	dir := t.TempDir()
+	logger := NewFileRequestLogger(true, dir, "", 0)
+	writer, err := logger.LogStreamingRequest("/v1/responses", "POST", nil, []byte("started"), "12345678")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = writer.WriteStatus(503, nil); err != nil {
+		t.Fatal(err)
+	}
+	writer.WriteChunkAsync([]byte("data: unavailable"))
+	if err = writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 ||
+		!strings.HasPrefix(entries[0].Name(), "error-v1-responses-closed--") ||
+		!strings.HasSuffix(entries[0].Name(), "-12345678.log") {
+		t.Fatalf("finished entries = %v, %v", entries, err)
 	}
 }

@@ -67,7 +67,7 @@ func TestGenerateFilenameKeepsOrdinaryPaths(t *testing.T) {
 	}
 }
 
-func TestCreateUniqueLogFileRejectsTraversalNames(t *testing.T) {
+func TestWriteClosedRequestLogRejectsTraversalNames(t *testing.T) {
 	dir := t.TempDir()
 	for _, bad := range []string{
 		"",
@@ -78,9 +78,8 @@ func TestCreateUniqueLogFileRejectsTraversalNames(t *testing.T) {
 		"sub/inside.log",
 		`sub\inside.log`,
 	} {
-		if f, path, err := createUniqueLogFile(dir, bad); err == nil {
-			_ = f.Close()
-			t.Fatalf("createUniqueLogFile(%q) succeeded with path %q, want error", bad, path)
+		if path, err := writeClosedRequestLog(dir, bad, func(*os.File) error { return nil }); err == nil {
+			t.Fatalf("writeClosedRequestLog(%q) succeeded with path %q, want error", bad, path)
 		}
 	}
 }

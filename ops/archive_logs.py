@@ -38,6 +38,14 @@ DEFAULT_ARCHIVE_ROOT = Path("/Volumes/Storage/backups/llm-logs/cliproxy/m5/live"
 DEFAULT_MOUNT_POINT = Path("/Volumes/Storage")
 # A collision copy is stored as "<name>.sha256-<digest>" beside the first one.
 COLLISION_SUFFIX = re.compile(r"\.sha256-[0-9a-f]{64}$")
+CLOSED_REQUEST_LOG = re.compile(r".+-closed--[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}(?:_[0-9]+)?-[^/]+\.log(?:\.gz)?$")
+ROTATED_SERVER_LOG = re.compile(r"main-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}\.[0-9]{3}\.log(?:\.gz)?$")
+
+
+def can_prune_log(name: str) -> bool:
+    return not name.startswith("incomplete-") and bool(
+        CLOSED_REQUEST_LOG.fullmatch(name) or ROTATED_SERVER_LOG.fullmatch(name)
+    )
 
 FileFingerprint = tuple[int, int, int, int, int]
 CachedFileFingerprint = tuple[int, int, int, int]
@@ -475,6 +483,9 @@ class LogArchiver:
             try:
                 if self._fingerprint(source) != fingerprint:
                     raise OSError("source changed before local prune")
+                if source.lstat().st_nlink != 1:
+                    self.logger.warning("Kept local %s: request log still has another link", source.name)
+                    continue
                 source.unlink()
             except OSError as error:
                 result.failures += 1
@@ -548,7 +559,7 @@ class LogArchiver:
             cached = verified.pop(source.name, None)
             try:
                 fingerprint = self._fingerprint(source)
-                prunable = source.name in backed_up
+                prunable = source.name in backed_up and can_prune_log(source.name)
                 if (not prunable and cached is not None and cached.source == fingerprint[1:]
                         and self._archive_copy_matches(cached)):
                     verified[source.name] = cached

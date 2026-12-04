@@ -307,13 +307,13 @@ func TestStreamingLogWritesNeverWaitForSlowConsumer(t *testing.T) {
 		wrapper.chunkChannel = make(chan []byte, 1)
 		wrapper.streamDone = make(chan struct{})
 		wrapper.WriteHeader(http.StatusOK)
-		go func() {
+		go func(chunks <-chan []byte) {
 			defer close(wrapper.streamDone)
-			for chunk := range wrapper.chunkChannel {
+			for chunk := range chunks {
 				time.Sleep(2900 * time.Microsecond)
 				streamWriter.WriteChunkAsync(chunk)
 			}
-		}()
+		}(wrapper.chunkChannel)
 
 		const writes = 1000
 		const data = "data: frame\n\n"
@@ -340,6 +340,9 @@ func TestStreamingLogWritesNeverWaitForSlowConsumer(t *testing.T) {
 		logs, errGlob := filepath.Glob(filepath.Join(logsDir, "*.log"))
 		if errGlob != nil || len(logs) != 1 {
 			t.Fatalf("expected one log, got %v (err=%v)", logs, errGlob)
+		}
+		if name := filepath.Base(logs[0]); !strings.HasPrefix(name, "incomplete-") || strings.Contains(name, "-closed--") {
+			t.Fatalf("a response with dropped chunks entered the closed namespace: %s", name)
 		}
 		raw, errRead := os.ReadFile(logs[0])
 		if errRead != nil {

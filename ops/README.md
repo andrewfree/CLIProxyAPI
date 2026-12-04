@@ -357,13 +357,32 @@ receipt.
 Factory reset, Docker volume deletion, and deleting `Docker.raw` are never watchdog actions.
 
 `com.rever.cliproxy-log-archive` runs at login and every 300 seconds with
-`--prune`. It considers closed `.log` and `.log.gz` files at least one hour
-old, including Lumberjack's closed `main-<timestamp>.log` rotations. It copies
-each one to the Storage archive and verifies the copy. It removes the Mac copy
-only once a committed encrypted backup part on Innie also holds the same bytes,
-about 1.5 to 2.5 days later. The active `main.log` stays local. When Storage is
+`--prune`. It considers `.log` and `.log.gz` files at least one hour old.
+It copies each one to Storage and verifies the copy. It can retire single-link
+request logs with the `-closed--` marker and closed Lumberjack rotations once
+a committed encrypted backup part on Innie holds the same bytes. The backup
+normally follows 1.5 to 2.5 days later. Legacy requests and `incomplete-*.log`
+captures remain on the Mac. The active `main.log` stays local. When Storage is
 not mounted, the job copies and removes nothing. When Innie is not mounted, it
 still copies but removes nothing.
+
+
+Before promoting the closed-log producer on the Mac, verify the running
+instance with `python3 ops/verify_fleet_instance.py --require-unlimited-request-logs`
+before and after activation. It requires full request logging and zero for
+both loaded producer deletion limits. Ship the marker-aware archive bundle
+under its own approval before allowing automatic source retirement during the
+transition. Verify file sync, directory sync and hard-link publication with an
+isolated probe on the Mac Docker log bind mount before promotion.
+
+The server allows up to five seconds for HTTP handlers and their log finalizers
+to drain on shutdown. Before a recreate, coordinate with clients and check for
+active streams. The container stop grace must exceed the application drain.
+A cancelled stream that finalizes writes an `incomplete-*.log` file. A forced
+exit can leave request and response spools named with a shared capture ID.
+Restart reports retained spools and preserves their bytes for inspection.
+The GET `/healthz` response adds `request_log_failures` when this process sees
+a publication failure. The request's HTTP status is logged with the warning.
 
 ## Install and inspect
 
@@ -570,10 +589,12 @@ remain: the Storage copy and the [encrypted backup](#encrypted-backup-of-the-arc
 on Innie. From November 22 the job ran `--archive-only`, and by November 28
 `~/cliproxy/logs` had grown to 25.4 GiB.
 
-Every run archives each closed log at least an hour old
+Every run copies each eligible log at least an hour old
 (`CLIPROXY_LOG_MIN_AGE_SECONDS`, 3600) as before. A prune run then deletes a
 Mac copy only after all of these hold:
 
+- the source has one link and its name identifies a published `-closed--`
+  request log or a closed Lumberjack `main-<timestamp>.log` rotation;
 - the archive root and `SHA256SUMS` already exist on the mounted volume (a prune
   run never creates them, so a different disk mounted as Storage is refused);
 - the run creates each archive folder level itself and refuses symlinks, so no
@@ -591,7 +612,7 @@ Mac copy only after all of these hold:
   since it was read, keeps the Mac copy; the run never falls back to plain
   `fsync`.
 
-So a log stays on the Mac until the backup has packed it, which takes until the
+An eligible closed log stays on the Mac until the backup has packed it, which takes until the
 next 04:30 run after its UTC day and the following one have both ended: about 1.5
 to 2.5 days. There is no window with a single copy. A log that waits is checked
 through the index, so it is not hashed again every five minutes. Before it

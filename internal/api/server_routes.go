@@ -49,7 +49,11 @@ func (s *Server) setupRoutes() {
 			return
 		}
 
-		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+		status := gin.H{"status": "ok"}
+		if failures := s.requestLogFailures.Load(); failures != 0 {
+			status["request_log_failures"] = failures
+		}
+		c.JSON(http.StatusOK, status)
 	}
 	s.engine.GET("/healthz", healthzHandler)
 	s.engine.HEAD("/healthz", healthzHandler)
