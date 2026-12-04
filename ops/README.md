@@ -605,6 +605,9 @@ Mac copy only after all of these hold:
   of a committed encrypted backup part on Innie (`.tar.zst.age`, `.members` and
   `.sha256` all present), read from `CLIPROXY_LOG_BACKUP_ROOT` on the mounted
   `CLIPROXY_LOG_BACKUP_MOUNT` (the backup job's own defaults);
+- the ciphertext of each part used for prune hashes to the SHA-256 in its
+  publication marker. The job hashes each such part once per run and retains
+  every Mac copy if a required part fails that check;
 - every copy about to lose its Mac twin, its folders and `SHA256SUMS` are
   flushed with `F_FULLFSYNC`, which empties the USB drive's write cache, and so
   are the three files of each backup part the run relies on and the backup
@@ -625,11 +628,16 @@ The run counts a failure and keeps every Mac copy when Storage is unmounted or
 read-only, the `SHA256SUMS` tail is malformed, the archive root or manifest is
 missing, a flush fails, or Innie is unmounted or its backup root missing or
 unreadable. When Storage is full, logs not yet copied stay, while logs already
-on Storage and in a backup part can still be removed. In these cases
-`~/cliproxy/logs` grows again, and the only sign is `failures=` in
-`ops/runtime/archive.log`, because the job's output goes to `/dev/null`. A log
-whose day is not backed up yet just waits, with no failure. Check
-`diskutil info /Volumes/Storage` for container free space. Read older logs
+on Storage and in a verified backup part can still be removed. Check `failures=`
+in `ops/runtime/archive.log` when `~/cliproxy/logs` starts growing. A log whose
+day is not backed up yet waits without counting as a failure.
+
+On macOS the job records `container_free_bytes` using `diskutil` for the mounted
+archive. It warns in `archive.log` below 41 GB, the high end of the observed
+daily archive growth, and sends a warning to the system log when the APFS
+container has zero free bytes. The archive continues to grow as it receives
+logs. Check `diskutil info /Volumes/Storage` for current Container Free Space.
+Read older logs
 under `/Volumes/Storage/backups/llm-logs/cliproxy/m5/live/requests/YYYY/MM/DD/`.
 Both modes keep a verification index in
 `ops/runtime/archive-index.json` under the instance root. A log about to be
@@ -655,6 +663,19 @@ are reported in `ops/runtime/archive.log`.
 The separate M5 OpenObserve sweeper still needs its first restore drill.
 With approval, put the Storage job in archive-only mode for the entire
 first batch and Will restore drill, then restore its scheduled prune mode.
+Use the shipped archive helper on the Mac to hold scheduled pruning without
+editing the LaunchAgent plist. Check that the command succeeds and the hold
+file exists before selecting the first batch. If the archive job owns the
+lock, wait for that run to finish and retry the hold command.
+
+```sh
+cd /Users/rever/cliproxy
+CLIPROXY_ROOT="$PWD" /opt/homebrew/bin/python3 /Users/rever/cliproxy-live/ops/archive_logs.py --hold-prune --verbose
+test -f ops/runtime/archive-prune.hold
+```
+
+The hold has no time limit. After the drill and with approval, run the same
+command with `--resume-prune --verbose` and confirm the hold file is gone.
 Keep the sweeper archive-only. The Storage job owns source retirement under
 the two-copy rule. Before ongoing sweeper use, verify it can complete ingest
 without relying on Mac files already eligible for Storage pruning.
@@ -667,7 +688,7 @@ without relying on Mac files already eligible for Storage pruning.
 - **What stays readable.** The `.members` lists and `.sha256` markers are not encrypted, so file names and plaintext SHA-256 values are visible on Innie. That lets `--check`, restores and later runs work without the private key.
 - **Lock and logs.** The lock file `.backup.lock` lives in the backup folder, so runs from any checkout exclude each other. Runs log to `ops/runtime/log-backup.log` under the instance root. A successful backup run writes `ops/runtime/log-backup-last-success`.
 
-Check every ciphertext against its `.sha256` without a key, or decrypt and check every member with the private key. `--verify` appends a line to each part's `.verified` file. Both modes report every failing part and exit 1, and a `--day` with no committed part fails:
+Check every ciphertext against its `.sha256` without a key, or decrypt and check every member with the private key. `--verify` appends a line to each verified part's `.verified` file. Both modes check every publication marker, report each missing or damaged companion, and exit 1 if any part fails or a requested `--day` has no published part.
 
 ```sh
 python3 ops/backup_log_archive.py --check --verbose

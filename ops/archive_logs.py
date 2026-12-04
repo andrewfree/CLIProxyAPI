@@ -10,9 +10,12 @@ import json
 import logging
 import logging.handlers
 import os
+import plistlib
 import re
 import shutil
+import subprocess
 import sys
+import syslog
 import tempfile
 import time
 import uuid
@@ -24,11 +27,11 @@ from typing import BinaryIO, Callable, NamedTuple
 
 if __package__:
     from .backup_log_archive import (DEFAULT_BACKUP_MOUNT, DEFAULT_BACKUP_ROOT, BackupError,
-                                     committed_parts, fsync_path, read_members)
+                                     check_part, committed_parts, fsync_path, read_members)
     from .instance_root import instance_root, MissingInstanceRoot
 else:
     from backup_log_archive import (DEFAULT_BACKUP_MOUNT, DEFAULT_BACKUP_ROOT, BackupError,
-                                    committed_parts, fsync_path, read_members)
+                                    check_part, committed_parts, fsync_path, read_members)
     from instance_root import instance_root, MissingInstanceRoot
 
 
@@ -36,6 +39,7 @@ else:
 # (for example --check-only from ops/README.md) inspects the live destination.
 DEFAULT_ARCHIVE_ROOT = Path("/Volumes/Storage/backups/llm-logs/cliproxy/m5/live")
 DEFAULT_MOUNT_POINT = Path("/Volumes/Storage")
+STORAGE_DAY_HEADROOM_BYTES = 41_000_000_000
 # A collision copy is stored as "<name>.sha256-<digest>" beside the first one.
 COLLISION_SUFFIX = re.compile(r"\.sha256-[0-9a-f]{64}$")
 CLOSED_REQUEST_LOG = re.compile(r".+-closed--[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}(?:_[0-9]+)?-[^/]+\.log(?:\.gz)?$")
@@ -56,6 +60,15 @@ class VerifiedCopy(NamedTuple):
     source: CachedFileFingerprint
     relative: str
     destination: CachedFileFingerprint
+
+
+class PruneCandidate(NamedTuple):
+    source: Path
+    source_fingerprint: FileFingerprint
+    destination: Path
+    copy: VerifiedCopy
+    digest: str
+    part: Path
 
 
 @dataclass(frozen=True)
@@ -461,26 +474,42 @@ class LogArchiver:
         fsync_path(root, strict=True)
         fsync_path(self._manifest_path, strict=True)
 
-    def _flush_backup(self, parts: set[Path]) -> None:
+    def _verify_and_flush_backup(
+        self, parts: set[Path]
+    ) -> dict[Path, tuple[set[tuple[str, str]], list[tuple[Path, FileFingerprint]]]]:
         # Innie is an SD card. Force each part this run relies on to the card
-        # rather than trust how the backup job flushed it. A part that has gone
-        # since it was read fails to open, which keeps every Mac copy.
+        # and check its bytes just once, even if it covers many Mac copies.
+        verified = {}
         for base in sorted(parts):
-            for suffix in (".tar.zst.age", ".members", ".sha256"):
-                fsync_path(Path(f"{base}{suffix}"), strict=True)
+            files = [Path(f"{base}{suffix}") for suffix in (".tar.zst.age", ".members", ".sha256")]
+            fingerprints = [(path, self._fingerprint(path)) for path in files]
+            for path in files:
+                fsync_path(path, strict=True)
+            _, members = check_part(base)
+            if any(self._fingerprint(path) != previous for path, previous in fingerprints):
+                raise OSError(f"{base.name} changed while verifying the encrypted backup")
+            verified[base] = (set(members), fingerprints)
         fsync_path(self.config.backup_root, strict=True)
+        return verified
 
-    def _prune(self, archived: list[tuple[Path, FileFingerprint, Path, Path]], result: ArchiveResult) -> None:
+    def _prune(self, archived: list[PruneCandidate], result: ArchiveResult) -> None:
         try:
-            self._flush_archive([destination for _, _, destination, _ in archived])
-            self._flush_backup({part for *_, part in archived})
-        except OSError as error:
+            self._flush_archive([entry.destination for entry in archived])
+            verified = self._verify_and_flush_backup({entry.part for entry in archived})
+        except (OSError, ValueError, BackupError) as error:
             result.failures += 1
-            self.logger.error("Kept %d local log(s): cannot flush the archive and its encrypted backup to disk: %s",
+            self.logger.error("Kept %d local log(s): cannot verify and flush the archive and its encrypted backup: %s",
                               len(archived), error)
             return
-        for source, fingerprint, _, _ in archived:
+        for source, fingerprint, destination, copy, digest, part in archived:
             try:
+                members, fingerprints = verified[part]
+                if (digest, copy.relative) not in members:
+                    raise OSError("encrypted backup member changed before local prune")
+                if any(self._fingerprint(path) != previous for path, previous in fingerprints):
+                    raise OSError("encrypted backup files changed before local prune")
+                if self._fingerprint(destination)[1:] != copy.destination:
+                    raise OSError("Storage copy changed before local prune")
                 if self._fingerprint(source) != fingerprint:
                     raise OSError("source changed before local prune")
                 if source.lstat().st_nlink != 1:
@@ -554,7 +583,7 @@ class LogArchiver:
                     result.failures += 1
                     self.logger.error("Kept every Mac copy this run: cannot flush to disk: %s", error)
                     backed_up = set()
-        archived: list[tuple[Path, FileFingerprint, Path, Path]] = []
+        archived: list[PruneCandidate] = []
         for source in candidates:
             cached = verified.pop(source.name, None)
             try:
@@ -570,7 +599,7 @@ class LogArchiver:
                 # bytes in a committed encrypted backup part.
                 part = committed.get(copy.relative, {}).get(digest) if prunable else None
                 if part is not None:
-                    archived.append((source, fingerprint, destination, part))
+                    archived.append(PruneCandidate(source, fingerprint, destination, copy, digest, part))
                 elif index_path is not None:
                     verified[source.name] = copy
             except OSError as error:
@@ -615,6 +644,30 @@ def build_logger(path: Path, *, verbose: bool = False) -> logging.Logger:
     return logger
 
 
+def report_storage_capacity(mount: Path, logger: logging.Logger) -> None:
+    if sys.platform != "darwin" or not mount.is_mount():
+        return
+    try:
+        result = subprocess.run(["/usr/sbin/diskutil", "info", "-plist", str(mount)],
+                                capture_output=True, check=True, timeout=5)
+        info = plistlib.loads(result.stdout)
+        if not isinstance(info, dict) or info.get("MountPoint") != str(mount):
+            raise ValueError("diskutil did not report the archive mount")
+        free = info.get("APFSContainerFree")
+        if type(free) is not int or free < 0:
+            raise ValueError("invalid APFS capacity for the archive mount")
+    except (OSError, ValueError, plistlib.InvalidFileException, subprocess.SubprocessError):
+        logger.warning("Storage archive capacity is unavailable from diskutil")
+        return
+    message = f"Storage archive capacity container_free_bytes={free}"
+    if free < STORAGE_DAY_HEADROOM_BYTES:
+        logger.warning("%s below the historical one-day growth of up to %d bytes", message, STORAGE_DAY_HEADROOM_BYTES)
+        if free == 0:
+            syslog.syslog(syslog.LOG_WARNING, f"cliproxy-log-archive: {message}")
+    else:
+        logger.info("%s", message)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -642,11 +695,16 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--archive-only", action="store_true", help="Keep local logs (the default)")
     mode.add_argument("--prune", action="store_true", help="Delete local logs after archive verification")
+    mode.add_argument("--hold-prune", action="store_true", help="Keep originals during scheduled archive runs")
+    mode.add_argument("--resume-prune", action="store_true", help="Clear the scheduled prune hold")
     parser.add_argument(
         "--check-only", action="store_true", help="Check mount and report eligible logs"
     )
     parser.add_argument("--verbose", action="store_true", help="Also write status to stderr")
     args = parser.parse_args()
+    hold_change = args.hold_prune or args.resume_prune
+    if hold_change and args.check_only:
+        parser.error("--check-only cannot change the scheduled prune hold")
     try:
         project_root = instance_root(__file__)
     except MissingInstanceRoot as error:
@@ -657,19 +715,53 @@ def main() -> int:
     runtime = project_root / "ops/runtime"
     logger = build_logger(runtime / "archive.log", verbose=args.verbose)
     lock_path = runtime / "archive.lock"
+    hold = runtime / "archive-prune.hold"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("w", encoding="utf-8") as lock:
+    with lock_path.open("a", encoding="utf-8") as lock:
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             logger.info("Another archive run is already active")
+            return int(hold_change)
+        if hold_change:
+            try:
+                if args.hold_prune:
+                    try:
+                        with hold.open("xb"):
+                            pass
+                    except FileExistsError:
+                        pass
+                    if not S_ISREG(hold.lstat().st_mode):
+                        raise OSError("the prune hold marker is not a regular file")
+                    fsync_path(hold)
+                    fsync_path(runtime)
+                    logger.info("Scheduled archive runs will keep Mac originals")
+                else:
+                    hold.unlink(missing_ok=True)
+                    fsync_path(runtime)
+                    logger.info("Scheduled archive runs can prune verified Mac copies")
+            except OSError as error:
+                logger.error("Could not change the scheduled prune hold: %s", error)
+                return 1
             return 0
+        try:
+            hold.lstat()
+        except FileNotFoundError:
+            prune = args.prune
+        except OSError as error:
+            logger.error("Could not check the scheduled prune hold. Keeping Mac originals: %s", error)
+            prune = False
+        else:
+            prune = False
+            if args.prune:
+                logger.info("Scheduled prune hold is active. Keeping Mac originals")
+        report_storage_capacity(args.mount_point, logger)
         config = ArchiveConfig(
             source_dir=args.source if args.source is not None else project_root / "logs",
             archive_root=args.destination,
             mount_point=args.mount_point,
             min_age_seconds=args.min_age_seconds,
-            prune=args.prune,
+            prune=prune,
             index_path=runtime / "archive-index.json",
             backup_root=Path(os.environ.get("CLIPROXY_LOG_BACKUP_ROOT", DEFAULT_BACKUP_ROOT)),
             backup_mount=Path(os.environ.get("CLIPROXY_LOG_BACKUP_MOUNT", DEFAULT_BACKUP_MOUNT)),

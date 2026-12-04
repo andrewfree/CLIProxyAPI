@@ -105,6 +105,25 @@ class BackupTest(unittest.TestCase):
         with self.assertRaisesRegex(backup.BackupError, "does not match its .sha256"):
             backup.verify_all(self.config, self.identity)
 
+    def test_check_and_verify_report_missing_companions_of_published_parts(self):
+        day = "2026-11-22"
+        self.add(day, "kept.log", b"good part")
+        backup.back_up(self.config, TODAY)
+        self.add(day, "lost-cipher.log", b"second part")
+        backup.back_up(self.config, TODAY)
+        self.add(day, "lost-members.log", b"third part")
+        backup.back_up(self.config, TODAY)
+        (self.backup_root / f"{day}.part02.tar.zst.age").unlink()
+        (self.backup_root / f"{day}.part03.members").unlink()
+
+        for label, run in (("check", backup.check_all),
+                           ("verify", functools.partial(backup.verify_all, identity=self.identity))):
+            for days in (None, [day]):
+                with self.subTest(mode=label, days=days):
+                    with self.assertRaisesRegex(backup.BackupError, r"(?s)part02.*part03"):
+                        run(self.config, days=days)
+        self.assertTrue((self.backup_root / f"{day}.part01.verified").is_file())
+
     def test_verify_catches_a_members_list_that_disagrees(self):
         self.add("2026-11-22", "a.log", b"alpha")
         backup.back_up(self.config, TODAY)
@@ -353,7 +372,9 @@ class BackupTest(unittest.TestCase):
         backup.back_up(self.config, TODAY)
         (self.backup_root / "2026-11-20.part01.tar.zst.age").unlink()
         backup.back_up(self.config, TODAY)  # repacks the 20th as part02
-        self.assertEqual(backup.verify_all(self.config, self.identity), {"parts_verified": 2})
+        with self.assertRaisesRegex(backup.BackupError, "2026-11-20.part01.tar.zst.age"):
+            backup.verify_all(self.config, self.identity)
+        self.assertTrue((self.backup_root / "2026-11-20.part02.verified").exists())
         self.assertTrue((self.backup_root / "2026-11-22.part01.verified").exists())
 
     def test_the_documented_verify_command_needs_no_recipient(self):

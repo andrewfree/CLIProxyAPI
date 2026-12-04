@@ -1,9 +1,12 @@
 from contextlib import redirect_stderr
 from dataclasses import replace
+import hashlib
 import io
 import logging
 import os
+import plistlib
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -73,11 +76,27 @@ class LogArchiverTest(unittest.TestCase):
         for day, lines in days.items():
             number = 1 + len(list(self.backup.glob(f"{day}.part*.tar.zst.age")))
             base = self.backup / f"{day}.part{number:02d}"
-            Path(f"{base}.tar.zst.age").write_bytes(b"ciphertext")
+            ciphertext = b"ciphertext"
+            Path(f"{base}.tar.zst.age").write_bytes(ciphertext)
             if members:
                 Path(f"{base}.members").write_text("\n".join(lines) + "\n")
             if marker:
-                Path(f"{base}.sha256").write_text(f"{'0' * 64}  {base.name}.tar.zst.age\n")
+                digest = hashlib.sha256(ciphertext).hexdigest()
+                Path(f"{base}.sha256").write_text(f"{digest}  {base.name}.tar.zst.age\n")
+
+    def test_corrupt_ciphertext_cannot_authorize_source_prune(self) -> None:
+        source = self.write_log(
+            "v1-responses-closed--2026-11-24T120000-12345678.log", b"keep exact bytes", age_seconds=7_200
+        )
+        self.assertEqual(self.archiver(prune=False).run().archived, 1)
+        self.back_up()
+        cipher, = self.backup.glob("*.tar.zst.age")
+        cipher.write_bytes(b"Ciphertext")  # same size, wrong digest
+        result = self.archiver().run()
+        self.assertEqual(result.pruned, 0)
+        self.assertEqual(result.failures, 1)
+        self.assertEqual(source.read_bytes(), b"keep exact bytes")
+        self.assertEqual(cipher.read_bytes(), b"Ciphertext")
 
     def test_archives_and_prunes_only_old_closed_logs(self) -> None:
         old_request = self.write_log(
@@ -890,6 +909,49 @@ class LogArchiverTest(unittest.TestCase):
 
         self.assertEqual(exit_.exception.code, 2)
         self.assertIn("not allowed with argument --archive-only", stderr.getvalue())
+
+    def test_scheduled_prune_respects_archive_only_hold(self) -> None:
+        source = self.source / "v1-responses-closed--2026-11-24T120000-12345678.log"
+        source.write_bytes(b"verify exact original")
+        old = time.time() - 7_200
+        os.utime(source, (old, old))
+        self.assertEqual(self.archiver(prune=False).run().archived, 1)
+        self.back_up()
+        env = {"CLIPROXY_ROOT": str(self.root), "CLIPROXY_LOG_SOURCE": str(self.source),
+               "CLIPROXY_LOG_ARCHIVE_ROOT": str(self.archive), "CLIPROXY_LOG_ARCHIVE_MOUNT": str(self.root),
+               "CLIPROXY_LOG_BACKUP_ROOT": str(self.backup), "CLIPROXY_LOG_BACKUP_MOUNT": str(self.root)}
+
+        def invoke(flag):
+            with (patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["archive_logs.py", flag]),
+                  patch.object(Path, "is_mount", return_value=True),
+                  patch.object(archive_logs, "build_logger", return_value=self.logger)):
+                return archive_logs.main()
+
+        hold = self.index.parent / "archive-prune.hold"
+        self.assertEqual(invoke("--hold-prune"), 0)
+        self.assertTrue(hold.is_file())
+        self.assertEqual(invoke("--prune"), 0)
+        self.assertEqual(source.read_bytes(), b"verify exact original")
+        self.assertEqual(invoke("--resume-prune"), 0)
+        self.assertFalse(hold.exists())
+        self.assertEqual(invoke("--prune"), 0)
+        self.assertFalse(source.exists())
+        self.assertEqual(next((self.archive / "requests").rglob(source.name)).read_bytes(), b"verify exact original")
+
+    def test_full_storage_reports_actual_container_capacity(self) -> None:
+        diskutil = subprocess.CompletedProcess([], 0, plistlib.dumps({
+            "MountPoint": str(self.root), "APFSContainerFree": 0, "FreeSpace": 100_000_000_000,
+        }))
+        argv = ["archive_logs.py", "--check-only", "--mount-point", str(self.root)]
+        with (patch.dict(os.environ, {"CLIPROXY_ROOT": str(self.root)}), patch.object(sys, "argv", argv),
+              patch.object(sys, "platform", "darwin"), patch.object(Path, "is_mount", return_value=True),
+              patch.object(subprocess, "run", return_value=diskutil),
+              patch("syslog.syslog") as system_log, patch.object(archive_logs, "build_logger", return_value=self.logger),
+              patch.object(LogArchiver, "run", return_value=archive_logs.ArchiveResult()),
+              self.assertLogs(self.logger, level="WARNING") as logs):
+            self.assertEqual(archive_logs.main(), 0)
+        self.assertIn("container_free_bytes=0", logs.output[0])
+        self.assertIn("container_free_bytes=0", system_log.call_args.args[1])
 
     def test_unmounted_destination_never_prunes(self) -> None:
         source = self.write_log(

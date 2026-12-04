@@ -99,23 +99,25 @@ def marker_days(backup_root: Path) -> list[str]:
     return sorted({m.group(1) for p in backup_root.glob("*.part*.sha256") if (m := PART_NAME.match(p.name))})
 
 
-def committed_parts(backup_root: Path, day: str) -> list[Path]:
-    """The committed parts of a day, as paths without suffix, in part order.
-
-    A part counts only when its .sha256 marker, ciphertext and .members all
-    exist, so files of a part damaged by a crash are packed again.
-    """
+def published_parts(backup_root: Path, day: str) -> list[Path]:
+    """Find publication markers even when a ciphertext or member list is gone."""
     parts = []
     for path in backup_root.glob(f"{day}.part*.sha256"):
         match = PART_NAME.match(path.name)
-        if not match:
-            continue
-        base = backup_root / path.name[: -len(".sha256")]
-        if Path(str(base) + ".tar.zst.age").is_file() and Path(str(base) + ".members").is_file():
-            parts.append((int(match.group(2)), base))
-        else:
-            log.warning("Ignoring %s: its ciphertext or .members file is missing", path.name)
+        if match and path.name[match.end():] == "sha256":
+            parts.append((int(match.group(2)), path.with_suffix("")))
     return [base for _, base in sorted(parts)]
+
+
+def committed_parts(backup_root: Path, day: str) -> list[Path]:
+    """Find parts with all three files so backup can pack missing members again."""
+    parts = []
+    for base in published_parts(backup_root, day):
+        if Path(str(base) + ".tar.zst.age").is_file() and Path(str(base) + ".members").is_file():
+            parts.append(base)
+        else:
+            log.warning("Ignoring %s.sha256: its ciphertext or .members file is missing", base.name)
+    return parts
 
 
 def next_part_number(backup_root: Path, day: str) -> int:
@@ -330,10 +332,8 @@ def write_part(config: Config, day: str, members: list[tuple[str, str]]) -> Path
 def verify_part(config: Config, base: Path, identity: Path) -> dict:
     """Decrypt one committed part and check its ciphertext and every member."""
     cipher = Path(str(base) + ".tar.zst.age")
-    recorded = Path(str(base) + ".sha256").read_text(encoding="utf-8").split("  ", 1)[0]
-    if sha256_file(cipher) != recorded:
-        raise BackupError(f"{cipher.name} does not match its .sha256")
-    expected = dict((relative, digest) for digest, relative in read_members(base))
+    recorded, members = check_part(base)
+    expected = {relative: digest for digest, relative in members}
     age = subprocess.Popen([config.age, "-d", "-i", str(identity), str(cipher)],
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     zstd = subprocess.Popen([config.zstd, "-q", "-dc"], stdin=age.stdout, stdout=subprocess.PIPE,
@@ -370,13 +370,22 @@ def verify_part(config: Config, base: Path, identity: Path) -> dict:
     return receipt
 
 
-def check_part(base: Path) -> None:
-    """Re-hash one committed ciphertext against its .sha256, without any key."""
+def check_part(base: Path) -> tuple[str, list[tuple[str, str]]]:
+    """Re-hash one ciphertext and read its member claims without a key."""
     cipher = Path(str(base) + ".tar.zst.age")
-    recorded = Path(str(base) + ".sha256").read_text(encoding="utf-8").split("  ", 1)[0]
+    marker = Path(str(base) + ".sha256").read_text(encoding="utf-8")
+    match = re.fullmatch(r"([a-f0-9]{64})  " + re.escape(cipher.name) + r"\n", marker)
+    if match is None:
+        raise BackupError(f"{base.name}.sha256 is malformed")
+    recorded = match[1]
     if sha256_file(cipher) != recorded:
         raise BackupError(f"{cipher.name} does not match its .sha256")
-    read_members(base)
+    members = read_members(base)
+    day = base.name.split(".", 1)[0].replace("-", "/")
+    if not members or any(not MANIFEST_LINE.fullmatch(f"{digest}  {relative}") or
+                          not relative.startswith(f"requests/{day}/") for digest, relative in members):
+        raise BackupError(f"{base.name}.members has an invalid record")
+    return recorded, members
 
 
 def prepare_destination(config: Config, create: bool) -> None:
@@ -435,7 +444,7 @@ def each_committed_part(config: Config, days: Iterable[str] | None):
     for day in marker_days(config.backup_root):
         if wanted is not None and day not in wanted:
             continue
-        for base in committed_parts(config.backup_root, day):
+        for base in published_parts(config.backup_root, day):
             seen.add(day)
             parts.append((day, base))
     missing = sorted(wanted - seen) if wanted is not None else []
