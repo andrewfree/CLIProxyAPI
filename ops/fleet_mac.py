@@ -27,6 +27,7 @@ HEALTH_WAIT = 240
 WILL_PROBE_TIMEOUT = 3
 MAX_HEALTH_BODY = 4096
 MONITOR_MAX_AGE = timedelta(minutes=20)
+STORAGE_DAY_HEADROOM_BYTES = 41_000_000_000
 LEASE_ID = re.compile(r"[0-9a-f]{16}")
 LEASE_FIELDS = ("thread", "project", "purpose", "why_mac")
 LEASE_LOCK_WAIT = 30
@@ -45,6 +46,10 @@ class MacError(Exception):
 
 def runtime_dir(root):
     return root / "ops/runtime/fleet"
+
+
+def storage_capacity_path(root):
+    return root / "ops/runtime/archive-storage-capacity.json"
 
 
 def marker_path(root):

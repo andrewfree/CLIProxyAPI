@@ -608,41 +608,54 @@ Mac copy only after all of these hold:
   copy or folder can end up outside the archive root;
 - the file and its Storage copy hash to the same SHA-256 in this run, and the
   copy is recorded in `SHA256SUMS`;
-- that exact archive path, with that SHA-256, is listed in the `.members` file
-  of a committed encrypted backup part on Innie (`.tar.zst.age`, `.members` and
-  `.sha256` all present), read from `CLIPROXY_LOG_BACKUP_ROOT` on the mounted
-  `CLIPROXY_LOG_BACKUP_MOUNT` (the backup job's own defaults);
-- the ciphertext of each part used for prune hashes to the SHA-256 in its
-  publication marker. The job hashes each such part once per run and retains
-  every Mac copy if a required part fails that check;
+- an Innie part has a restore receipt created by `backup_log_archive.py --verify`.
+  It binds the part name and ciphertext SHA-256 to every path and SHA-256
+  recovered from the decrypted archive. A checksum marker, member list, or
+  older count-only `.verified` record by itself cannot authorize a prune.
+  The job reads the backup from `CLIPROXY_LOG_BACKUP_ROOT` on the mounted
+  `CLIPROXY_LOG_BACKUP_MOUNT`;
+- in this run, the ciphertext hashes to both the publication marker and
+  the restore receipt, and the current member list matches the receipt.
+  The selected part's files are checked again for changes before each unlink;
 - every copy about to lose its Mac twin, its folders and `SHA256SUMS` are
   flushed with `F_FULLFSYNC`, which empties the USB drive's write cache, and so
-  are the three files of each backup part the run relies on and the backup
+  are the ciphertext, member list, marker, restore receipt and backup
   folder on Innie's SD card. A failing `F_FULLFSYNC`, or a part that has gone
   since it was read, keeps the Mac copy; the run never falls back to plain
   `fsync`.
 
-An eligible closed log stays on the Mac until the backup has packed it, which takes until the
-next 04:30 run after its UTC day and the following one have both ended: about 1.5
-to 2.5 days. There is no window with a single copy. A log that waits is checked
+An eligible closed log stays on the Mac until the backup has packed it and
+an operator has verified that part with the recovery key. Packing happens at
+04:30 after the log's UTC day and the following day have ended, about 1.5 to
+2.5 days. Verification and the next prune pass can add time. A log that waits is checked
 through the index, so it is not hashed again every five minutes. Before it
 hashes any log it could remove, a run flushes the Storage archive and the Innie
 backup folder once. If either disk refuses `F_FULLFSYNC`, every log goes
 through the index and nothing is removed. Files that reach a day after its first
 backup part wait for the next part.
 
+Each scheduled pass reads at most one eligible ciphertext and remembers its
+position for the next pass, including after a failed part. A staged source
+with multiple links does not trigger a read. A damaged part can delay its own
+logs, while later passes continue with independent eligible parts. A single
+large part can still take longer than the five-minute timer. Its bytes are
+checked again whenever a pass needs them to retire a source.
+
 The run counts a failure and keeps every Mac copy when Storage is unmounted or
 read-only, the `SHA256SUMS` tail is malformed, the archive root or manifest is
-missing, a flush fails, or Innie is unmounted or its backup root missing or
+missing, an initial root flush fails, or Innie is unmounted or its backup root missing or
 unreadable. When Storage is full, logs not yet copied stay, while logs already
 on Storage and in a verified backup part can still be removed. Check `failures=`
-in `ops/runtime/archive.log` when `~/cliproxy/logs` starts growing. A log whose
-day is not backed up yet waits without counting as a failure.
+in `ops/runtime/archive.log` when `~/cliproxy/logs` starts growing. A log
+without a restore receipt waits without counting as a failure.
 
 On macOS the job records `container_free_bytes` using `diskutil` for the mounted
 archive. It warns in `archive.log` below 41 GB, the high end of the observed
 daily archive growth, and sends a warning to the system log when the APFS
-container has zero free bytes. The archive continues to grow as it receives
+container has zero free bytes. The fleet monitor texts after two consecutive
+ticks see low capacity and rearms after two healthy ticks. It
+uses observations at most 15 minutes old and retries only a confirmed
+delivery failure. The archive continues to grow as it receives
 logs. Check `diskutil info /Volumes/Storage` for current Container Free Space.
 Read older logs
 under `/Volumes/Storage/backups/llm-logs/cliproxy/m5/live/requests/YYYY/MM/DD/`.
@@ -695,12 +708,24 @@ without relying on Mac files already eligible for Storage pruning.
 - **What stays readable.** The `.members` lists and `.sha256` markers are not encrypted, so file names and plaintext SHA-256 values are visible on Innie. That lets `--check`, restores and later runs work without the private key.
 - **Lock and logs.** The lock file `.backup.lock` lives in the backup folder, so runs from any checkout exclude each other. Runs log to `ops/runtime/log-backup.log` under the instance root. A successful backup run writes `ops/runtime/log-backup-last-success`.
 
-Check every ciphertext against its `.sha256` without a key, or decrypt and check every member with the private key. `--verify` appends a line to each verified part's `.verified` file. Both modes check every publication marker, report each missing or damaged companion, and exit 1 if any part fails or a requested `--day` has no published part.
+Check every ciphertext against its `.sha256` without a key, or decrypt and
+check every member with the private key. `--verify` writes an immutable
+`.verified.json` receipt after a successful decrypt and hash comparison.
+The receipt records the part name, the ciphertext hash and every recovered
+member's path and hash. Older `.verified` files are retained as audit history.
+Neither the scheduled backup job nor the prune job uses the private key.
 
 ```sh
 python3 ops/backup_log_archive.py --check --verbose
 python3 ops/backup_log_archive.py --verify --identity <age identity file> --verbose
 ```
+
+Use `--day YYYY-MM-DD` to limit verification to a closed UTC day. Both health
+commands report known publications with missing markers or companions. A
+damaged part is reported as recovered only after other intact restore-verified
+parts cover every path and hash in its original restore receipt. When the
+original receipt is unavailable, the health check keeps reporting the part
+for investigation.
 
 **Restore a file.** Find its part, then decrypt and extract only that path:
 
@@ -712,7 +737,15 @@ age -d -i <age identity file> <day>.partNN.tar.zst.age | zstd -dc | tar -xf - re
 
 A part is one stream, so damage inside a ciphertext loses the files after it in that part. Run `--check` after anything unusual happens to Innie.
 
-**Retire a damaged part.** Rename its marker, for example `mv <part>.sha256 <part>.sha256.retired`. The next backup run packs that part's files again from Storage, if they are still there.
+**Recover a damaged part.** Keep its files and metadata in place. The nightly
+job can repack available members when companions are missing or a modified
+part fails its recorded checks. To explicitly repack a known damaged part,
+run `python3 ops/backup_log_archive.py --repack-part YYYY-MM-DD.partNN` with
+the same public recipient the backup job uses. A verified part supplies its
+exact member list. An older part without a restore receipt falls back to
+the Storage manifest for that UTC day, and its original damage stays visible
+for investigation. The command writes a new part under a new number. Verify
+that part with the recovery key before relying on it.
 
 **Install.** Run from a clean worktree at the reviewed, merged commit, after Andrew's `promote fleet <id>` phrase. Ship the bundle, then install the plist verbatim: P0 requires an installed copy to match the shipped bytes.
 
@@ -725,7 +758,11 @@ launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$label.plist"
 launchctl kickstart "gui/$(id -u)/$label"   # first run now; it takes hours on the SD card
 ```
 
-After the first run, run `--verify` once. It is the only proof that the shipped recipient matches the private key. Innie is an SD card that writes about 7 MB/s.
+After the first run, verify the initial parts and then verify later parts
+before pruning Mac originals. Use the recovery key only in an approved
+verification run. Keep the current job archive-only until the verification
+workflow and separate approval to resume pruning are in place. Innie is an SD
+card that writes about 7 MB/s.
 
 ### Repair a malformed manifest tail
 
