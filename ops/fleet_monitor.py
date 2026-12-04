@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 if __package__:
     from . import fleet_mac, fleet_monitor_probe as probes, fleetctl
@@ -283,7 +284,18 @@ def will_down_message(will, mac):
             "ones or use codex_cliproxy_mac. claude_cliproxy fails over per request.")
 
 
-def status_alerts(state, hosts, parity):
+def archive_storage_capacity(root, now):
+    reading = read_json(fleet_mac.storage_capacity_path(root), None)
+    if not isinstance(reading, dict):
+        return None
+    checked = probes.timestamp(reading.get("checked_at"))
+    free = reading.get("container_free_bytes")
+    if checked is None or not timedelta(0) <= now - checked <= timedelta(minutes=15):
+        return None
+    return free if type(free) is int and free >= 0 else None
+
+
+def status_alerts(state, hosts, parity, *, storage_free=None):
     alerts = []
     previous = state.setdefault("health_alerts", {})
     will, mac = hosts["will"], hosts["m5"]
@@ -303,6 +315,11 @@ def status_alerts(state, hosts, parity):
     if parity is not None:
         issues.append(("parity-drift", {"drift": True, "equal": False}.get(parity.get("status")),
                        "Fleet parity drift appeared. Check the latest parity report.", "Fleet parity is equal again."))
+    if storage_free is not None:
+        opening = ("Storage log archive is full." if storage_free == 0 else
+                   f"Storage log archive headroom is below 41 GB ({storage_free / 1e9:.1f} GB free).")
+        issues.append(("storage-headroom", storage_free < fleet_mac.STORAGE_DAY_HEADROOM_BYTES,
+                       opening, "Storage log archive headroom recovered."))
     for key, failing, opening, closing in issues:
         current = previous.get(key, False)
         if isinstance(current, bool):
@@ -461,14 +478,27 @@ def summary_records(state, records, now):
     return displayed
 
 
-def start_log_count(file, start, end):
-    count = 0
-    with file.open("rb") as stream:
+def start_log_count(file, day, index=None):
+    with open(file, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as stream:
         snapshot = os.fstat(stream.fileno())
         if not stat.S_ISREG(snapshot.st_mode):
             raise OSError("Start log is not a regular file")
-        remaining = snapshot.st_size
-        oversized = False
+        identity = [str(file.absolute()), snapshot.st_dev, snapshot.st_ino]
+        zone = [os.environ.get("TZ"), list(time.tzname), time.timezone, time.altzone]
+        cached = index or {}
+        offset, size = cached.get("offset"), cached.get("size")
+        counts = cached.get("days")
+        reusable = (cached.get("identity") == identity and cached.get("zone") == zone
+                    and type(offset) is int and type(size) is int and 0 <= offset <= size <= snapshot.st_size
+                    and isinstance(counts, dict) and all(type(count) is int and count >= 0 for count in counts.values())
+                    and type(cached.get("oversized")) is bool
+                    and (size < snapshot.st_size
+                         or (cached.get("mtime_ns") == snapshot.st_mtime_ns
+                             and cached.get("ctime_ns") == snapshot.st_ctime_ns)))
+        days = dict(counts) if reusable else {}
+        stream.seek(offset if reusable else 0)
+        remaining = snapshot.st_size - stream.tell()
+        oversized = cached["oversized"] if reusable else False
         # Read the complete size observed at open, including out-of-order events.
         # Limit every read so even a damaged, unbounded row cannot grow memory.
         while remaining:
@@ -477,9 +507,13 @@ def start_log_count(file, start, end):
                 raise OSError("Start log was truncated during read")
             remaining -= len(line)
             complete = line.endswith(b"\n")
-            if oversized or len(line) > START_ROW_LIMIT or not complete:
+            if oversized or len(line) > START_ROW_LIMIT:
                 oversized = not complete
                 continue
+            if not complete:
+                # A legacy launcher may finish this bounded row on its next append.
+                stream.seek(-len(line), os.SEEK_CUR)
+                break
             try:
                 row = json.loads(line)
             except (ValueError, RecursionError):
@@ -490,12 +524,29 @@ def start_log_count(file, start, end):
             if type(child_pid) is not int or child_pid <= 0:
                 continue
             at = probes.timestamp(row.get("ts"))
-            if at is not None and start <= at < end:
-                count += 1
-    return count
+            if at is not None:
+                try:
+                    event_day = at.astimezone().date().isoformat()
+                except (ValueError, OverflowError, OSError):
+                    continue
+                days[event_day] = days.get(event_day, 0) + 1
+        after = os.fstat(stream.fileno())
+        if (after.st_size < snapshot.st_size
+                or (after.st_size == snapshot.st_size
+                    and (after.st_mtime_ns != snapshot.st_mtime_ns
+                         or after.st_ctime_ns != snapshot.st_ctime_ns))):
+            raise OSError("Start log changed during read")
+        if index is not None:
+            index.clear()
+            index.update(identity=identity, zone=zone, days=days, offset=stream.tell(),
+                         size=snapshot.st_size, mtime_ns=snapshot.st_mtime_ns,
+                         ctime_ns=snapshot.st_ctime_ns, oversized=oversized)
+    return days.get(day.isoformat(), 0)
 
 
-def previous_day_failovers(runtime, day):
+def previous_day_failovers(runtime, day, *, legacy_index=None):
+    if legacy_index is None:
+        legacy_index = {}
     previous_day = day - timedelta(days=1)
     start = datetime.combine(previous_day, local_time()).astimezone()
     end = datetime.combine(day, local_time()).astimezone()
@@ -515,7 +566,12 @@ def previous_day_failovers(runtime, day):
         counts[provider] = 0
         for file in files:
             try:
-                counts[provider] += start_log_count(file, start, end)
+                # Only the undated files accumulate years of history. Keep their
+                # cursors in monitor state independently of notification delivery.
+                index = legacy_index.setdefault(provider, {}) if file == base else None
+                if index is not None and not isinstance(index, dict):
+                    index = legacy_index[provider] = {}
+                counts[provider] += start_log_count(file, previous_day, index)
             except FileNotFoundError:
                 continue
             except OSError:
@@ -650,7 +706,8 @@ def tick(root, hosts, runtime, command, no_notify):
         pending = candidate.pop("pending_alerts", {})
         alerts = pending.pop("messages", [])
         candidate.update(pending)
-        alerts += status_alerts(candidate, health, latest if parity_due else None)
+        alerts += status_alerts(candidate, health, latest if parity_due else None,
+                                storage_free=archive_storage_capacity(root, now))
         alerts += quota_alerts(candidate, records, now)
         alerts += sign_in_alerts(candidate, observed, now)
         messages = list(alerts)
@@ -658,7 +715,11 @@ def tick(root, hosts, runtime, command, no_notify):
         day = local.date().isoformat()
         summary_due = local.time() >= DAILY_AT and day > state.get("summary_day", "")
         if summary_due:
-            failovers = previous_day_failovers(runtime, local.date())
+            legacy_index = state.get("legacy_start_logs")
+            if not isinstance(legacy_index, dict):
+                legacy_index = state["legacy_start_logs"] = {}
+            failovers = previous_day_failovers(runtime, local.date(), legacy_index=legacy_index)
+            candidate["legacy_start_logs"] = deepcopy(legacy_index)
             messages.append(daily_message(day, daily_records, health, latest, seen_outages, failovers))
             candidate["summary_day"] = day
         if not messages:
