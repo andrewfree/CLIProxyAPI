@@ -24,6 +24,7 @@ import (
 const requestBodyOverrideContextKey = "REQUEST_BODY_OVERRIDE"
 const responseBodyOverrideContextKey = "RESPONSE_BODY_OVERRIDE"
 const websocketTimelineOverrideContextKey = "WEBSOCKET_TIMELINE_OVERRIDE"
+const requestBodyReadFailedMarker = "[REQUEST BODY READ FAILED]"
 
 // RequestInfo holds essential details of an incoming HTTP request for logging purposes.
 type RequestInfo struct {
@@ -34,6 +35,20 @@ type RequestInfo struct {
 	RequestID           string                      // RequestID is the unique identifier for the request.
 	Timestamp           time.Time                   // Timestamp is when the request was received.
 	deferredBodyCapture *deferredRequestBodyCapture // deferredBodyCapture spools large error-only request bodies.
+	bodyReadErr         error                       // A transport error during eager capture.
+}
+
+func (info *RequestInfo) requestBodyReadError() error {
+	if info == nil {
+		return nil
+	}
+	if info.bodyReadErr != nil {
+		return info.bodyReadErr
+	}
+	if info.deferredBodyCapture != nil {
+		return info.deferredBodyCapture.readErr
+	}
+	return nil
 }
 
 // ResponseWriterWrapper wraps the standard gin.ResponseWriter to intercept and log response data.
@@ -230,11 +245,15 @@ func (w *ResponseWriterWrapper) WriteHeader(statusCode int) {
 			if !w.panicked && isUnroutedNotFound(w.ginContext, statusCode, extractAPIResponseErrors(w.ginContext)) {
 				w.isStreaming = false
 			} else {
+				requestBody := w.currentCapturedRequestBody()
+				if w.requestInfo.requestBodyReadError() != nil {
+					requestBody, _ = w.extractRequestBody(nil)
+				}
 				streamWriter, err := w.logger.LogStreamingRequest(
 					w.requestInfo.URL,
 					w.requestInfo.Method,
 					w.requestInfo.Headers,
-					w.currentCapturedRequestBody(),
+					requestBody,
 					w.requestInfo.RequestID,
 				)
 				if err == nil && streamWriter != nil {
@@ -321,19 +340,20 @@ func (w *ResponseWriterWrapper) currentCapturedRequestBody() []byte {
 	if w.requestInfo.deferredBodyCapture == nil || w.requestInfo.deferredBodyCapture.bytesRead == 0 {
 		return nil
 	}
-	body, _, errRead := w.requestInfo.deferredBodyCapture.Bytes()
+	// Header classification can run while the handler is still reading. Only
+	// freeze the deferred capture here when the request body has been consumed.
+	if !w.requestInfo.deferredBodyCapture.isComplete() {
+		return nil
+	}
+	body, marker, errRead := w.requestInfo.deferredBodyCapture.Bytes()
 	if errRead != nil || len(body) == 0 {
 		return nil
 	}
-	encoding := ""
-	for key, values := range w.requestInfo.Headers {
-		if strings.EqualFold(key, "Content-Encoding") && len(values) > 0 {
-			encoding = values[0]
-			break
-		}
+	body = decodeCapturedRequestBodyForLogWithLimit(body, w.requestContentEncoding(), maxDeferredErrorRequestBodyBytes)
+	if marker == "" {
+		w.requestInfo.Body = body
 	}
-	w.requestInfo.Body = decodeCapturedRequestBodyForLogWithLimit(body, encoding, maxDeferredErrorRequestBodyBytes)
-	return w.requestInfo.Body
+	return body
 }
 
 // processStreamingChunks runs in a separate goroutine to process response chunks from the chunkChannel.
@@ -426,6 +446,13 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) (finalizeErr error) {
 
 	if w.isStreaming && w.streamWriter != nil {
 		w.drainStreamingChunks()
+		if w.requestInfo.requestBodyReadError() != nil {
+			w.markStreamLogIncomplete()
+			if writer, ok := w.streamWriter.(interface{ SetCapturedRequestBody([]byte) }); ok {
+				body, _ := w.extractRequestBody(c)
+				writer.SetCapturedRequestBody(body)
+			}
+		}
 
 		if chunks, byteCount := w.streamLogDrops.Counts(); chunks > 0 {
 			if writer, ok := w.streamWriter.(logging.StreamingLogDropReporter); ok {
@@ -485,12 +512,9 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) (finalizeErr error) {
 		if len(slicesAPIResponseError) > 0 {
 			_ = w.streamWriter.WriteAPIResponseErrors(slicesAPIResponseError)
 		}
-		if err := w.streamWriter.Close(); err != nil {
-			w.streamWriter = nil
-			return err
-		}
+		errClose := w.streamWriter.Close()
 		w.streamWriter = nil
-		return nil
+		return errors.Join(w.requestInfo.requestBodyReadError(), errClose)
 	}
 
 	apiRequest := w.extractAPIRequest(c)
@@ -503,7 +527,14 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) (finalizeErr error) {
 			apiResponse = deferredResponse
 		}
 	}
-	return w.logRequest(w.extractRequestBody(c), finalStatusCode, w.cloneHeaders(), w.extractResponseBody(c), w.extractWebsocketTimeline(c), websocketTimelineSource, apiRequest, apiRequestSource, apiResponse, apiResponseSource, w.extractAPIWebsocketTimeline(c), apiWebsocketTimelineSource, w.extractAPIResponseTimestamp(c), slicesAPIResponseError, forceLog)
+	requestBody, errCapture := w.extractRequestBody(c)
+	websocketInterrupted := c.GetBool(logging.RequestLogInterruptedContextKey)
+	websocketTimeline := w.extractWebsocketTimeline(c)
+	if websocketInterrupted {
+		websocketTimeline = append(websocketTimeline, "\n[RESPONSE WEBSOCKET INTERRUPTED]\n"...)
+	}
+	errLog := w.logRequest(requestBody, finalStatusCode, w.cloneHeaders(), w.extractResponseBody(c), websocketTimeline, websocketTimelineSource, apiRequest, apiRequestSource, apiResponse, apiResponseSource, w.extractAPIWebsocketTimeline(c), apiWebsocketTimelineSource, w.extractAPIResponseTimestamp(c), slicesAPIResponseError, forceLog, errCapture != nil || websocketInterrupted)
+	return errors.Join(errCapture, errLog)
 }
 
 func (w *ResponseWriterWrapper) finishIncompleteStreamLog(err error) error {
@@ -656,39 +687,47 @@ func (w *ResponseWriterWrapper) extractAPIResponseTimestamp(c *gin.Context) time
 	return time.Time{}
 }
 
-func (w *ResponseWriterWrapper) extractRequestBody(c *gin.Context) []byte {
-	if body := extractBodyOverride(c, requestBodyOverrideContextKey); len(body) > 0 {
-		return body
-	}
+func (w *ResponseWriterWrapper) extractRequestBody(c *gin.Context) ([]byte, error) {
+	override := extractBodyOverride(c, requestBodyOverrideContextKey)
 	if w.requestInfo == nil {
-		return nil
+		return override, nil
 	}
-	if len(w.requestInfo.Body) > 0 {
-		return w.requestInfo.Body
+	info := w.requestInfo
+	body := info.Body
+	if len(override) > 0 {
+		body = override
 	}
-	if w.requestInfo.deferredBodyCapture == nil {
-		return nil
+	if info.bodyReadErr != nil {
+		return appendRequestBodyMarker(body, requestBodyReadFailedMarker), info.bodyReadErr
 	}
-	body, statusMarker, errRead := w.requestInfo.deferredBodyCapture.Bytes()
-	if errRead != nil {
-		log.WithError(errRead).Warn("failed to read deferred request body capture")
-		return nil
+	capture := info.deferredBodyCapture
+	if capture == nil || (len(body) > 0 && capture.readErr == nil) {
+		return body, nil
 	}
-	encoding := ""
+	captured, marker, errRead := capture.Bytes()
+	if len(body) == 0 {
+		body = decodeCapturedRequestBodyForLogWithLimit(captured, w.requestContentEncoding(), maxDeferredErrorRequestBodyBytes)
+	}
+	return appendRequestBodyMarker(body, marker), errRead
+}
+
+func (w *ResponseWriterWrapper) requestContentEncoding() string {
 	for key, values := range w.requestInfo.Headers {
 		if strings.EqualFold(key, "Content-Encoding") && len(values) > 0 {
-			encoding = values[0]
-			break
+			return values[0]
 		}
 	}
-	body = decodeCapturedRequestBodyForLogWithLimit(body, encoding, maxDeferredErrorRequestBodyBytes)
-	if statusMarker == "" {
+	return ""
+}
+
+func appendRequestBodyMarker(body []byte, marker string) []byte {
+	if marker == "" {
 		return body
 	}
 	if len(body) > 0 && !bytes.HasSuffix(body, []byte("\n")) {
 		body = append(body, '\n')
 	}
-	return append(body, statusMarker...)
+	return append(body, marker...)
 }
 
 func (w *ResponseWriterWrapper) extractResponseBody(c *gin.Context) []byte {
@@ -745,7 +784,7 @@ func extractBodyOverride(c *gin.Context, key string) []byte {
 	return nil
 }
 
-func (w *ResponseWriterWrapper) logRequest(requestBody []byte, statusCode int, headers map[string][]string, body, websocketTimeline []byte, websocketTimelineSource *logging.FileBodySource, apiRequestBody []byte, apiRequestSource *logging.FileBodySource, apiResponseBody []byte, apiResponseSource *logging.FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *logging.FileBodySource, apiResponseTimestamp time.Time, apiResponseErrors []*interfaces.ErrorMessage, forceLog bool) error {
+func (w *ResponseWriterWrapper) logRequest(requestBody []byte, statusCode int, headers map[string][]string, body, websocketTimeline []byte, websocketTimelineSource *logging.FileBodySource, apiRequestBody []byte, apiRequestSource *logging.FileBodySource, apiResponseBody []byte, apiResponseSource *logging.FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *logging.FileBodySource, apiResponseTimestamp time.Time, apiResponseErrors []*interfaces.ErrorMessage, forceLog, incomplete bool) error {
 	if w.requestInfo == nil {
 		return nil
 	}
@@ -753,7 +792,13 @@ func (w *ResponseWriterWrapper) logRequest(requestBody []byte, statusCode int, h
 	if loggerWithAllSources, ok := w.logger.(interface {
 		LogRequestWithOptionsAndAllSources(string, string, map[string][]string, []byte, int, map[string][]string, []byte, []byte, *logging.FileBodySource, []byte, *logging.FileBodySource, []byte, *logging.FileBodySource, []byte, *logging.FileBodySource, []*interfaces.ErrorMessage, bool, string, time.Time, time.Time) error
 	}); ok {
-		return loggerWithAllSources.LogRequestWithOptionsAndAllSources(
+		writeLog := loggerWithAllSources.LogRequestWithOptionsAndAllSources
+		if incompleteLogger, ok := w.logger.(interface {
+			LogIncompleteRequestWithOptionsAndAllSources(string, string, map[string][]string, []byte, int, map[string][]string, []byte, []byte, *logging.FileBodySource, []byte, *logging.FileBodySource, []byte, *logging.FileBodySource, []byte, *logging.FileBodySource, []*interfaces.ErrorMessage, bool, string, time.Time, time.Time) error
+		}); incomplete && ok {
+			writeLog = incompleteLogger.LogIncompleteRequestWithOptionsAndAllSources
+		}
+		return writeLog(
 			w.requestInfo.URL,
 			w.requestInfo.Method,
 			w.requestInfo.Headers,

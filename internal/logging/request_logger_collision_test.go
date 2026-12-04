@@ -129,6 +129,9 @@ func TestClosedRequestLogFilenameLeavesRoomForErrorAndCollision(t *testing.T) {
 	if len(filename)+len("_1000.gz")+archiveCollisionSuffixBytes > 255 || !utf8.ValidString(filename) {
 		t.Fatalf("filename exceeds a directory component or splits a rune: %q (%d bytes)", filename, len(filename))
 	}
+	if incomplete := incompleteLogName(filename); len(incomplete)+len("_1000.gz")+archiveCollisionSuffixBytes > maxLogComponentBytes {
+		t.Errorf("incomplete archive collision name exceeds a directory component: %q (%d bytes)", incomplete, len(incomplete)+len("_1000.gz")+archiveCollisionSuffixBytes)
+	}
 	if !strings.HasPrefix(filename, "error-v1beta-models-") || !strings.Contains(filename, "-closed--") || !strings.HasSuffix(filename, "-12345678.log") {
 		t.Fatalf("filename lost identifiers: %q", filename)
 	}

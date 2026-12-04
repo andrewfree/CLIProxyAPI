@@ -38,6 +38,8 @@ type FileStreamingLogWriter struct {
 
 	// requestBodyPath is a temporary file path holding the request body.
 	requestBodyPath string
+	// capturedRequestBody replaces the initial snapshot after a late read failure.
+	capturedRequestBody []byte
 
 	// responseBodyPath is a temporary file path holding the streaming response body.
 	responseBodyPath string
@@ -265,6 +267,11 @@ func (w *FileStreamingLogWriter) MarkIncomplete() {
 	w.incomplete = true
 }
 
+// SetCapturedRequestBody replaces the request snapshot used for final assembly.
+func (w *FileStreamingLogWriter) SetCapturedRequestBody(body []byte) {
+	w.capturedRequestBody = body
+}
+
 // Discard stops the streaming writer and removes temporary files without creating a final log file.
 func (w *FileStreamingLogWriter) Discard() error {
 	if w == nil {
@@ -315,7 +322,11 @@ func (w *FileStreamingLogWriter) asyncWriter() {
 }
 
 func (w *FileStreamingLogWriter) writeFinalLog(logFile *os.File) error {
-	if errWrite := writeRequestInfoWithBody(logFile, w.url, w.method, w.requestHeaders, nil, w.requestBodyPath, w.timestamp, "http", inferUpstreamTransport(w.apiRequest, w.apiRequestSource, w.apiResponse, w.apiResponseSource, w.apiWebsocketTimeline, nil, nil), true); errWrite != nil {
+	bodyPath := w.requestBodyPath
+	if w.capturedRequestBody != nil {
+		bodyPath = ""
+	}
+	if errWrite := writeRequestInfoWithBody(logFile, w.url, w.method, w.requestHeaders, w.capturedRequestBody, bodyPath, w.timestamp, "http", inferUpstreamTransport(w.apiRequest, w.apiRequestSource, w.apiResponse, w.apiResponseSource, w.apiWebsocketTimeline, nil, nil), true); errWrite != nil {
 		return errWrite
 	}
 	if errWrite := writeAPISection(logFile, "=== API WEBSOCKET TIMELINE ===\n", "=== API WEBSOCKET TIMELINE", w.apiWebsocketTimeline, time.Time{}); errWrite != nil {

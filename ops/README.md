@@ -370,19 +370,31 @@ still copies but removes nothing.
 Before promoting the closed-log producer on the Mac, verify the running
 instance with `python3 ops/verify_fleet_instance.py --require-unlimited-request-logs`
 before and after activation. It requires full request logging and zero for
-both loaded producer deletion limits. Ship the marker-aware archive bundle
+both loaded producer deletion limits, `error-logs-max-files` and
+`logs-max-total-size-mb`. Ship the marker-aware archive bundle
 under its own approval before allowing automatic source retirement during the
-transition. Verify file sync, directory sync and hard-link publication with an
-isolated probe on the Mac Docker log bind mount before promotion.
+transition. Before promotion, record the disposition of the legacy Mac log
+backlog. On the Mac Docker log bind mount, run an isolated probe for file sync,
+directory sync and hard-link publication. Record p50 and p99 request log
+finalization latency for buffered and streaming fixtures on that same mount.
 
-The server allows up to five seconds for HTTP handlers and their log finalizers
-to drain on shutdown. Before a recreate, coordinate with clients and check for
-active streams. The container stop grace must exceed the application drain.
-A cancelled stream that finalizes writes an `incomplete-*.log` file. A forced
-exit can leave request and response spools named with a shared capture ID.
-Restart reports retained spools and preserves their bytes for inspection.
-The GET `/healthz` response adds `request_log_failures` when this process sees
-a publication failure. The request's HTTP status is logged with the warning.
+The server allows up to five seconds for HTTP handlers, Responses WebSocket
+sessions and their log finalizers to drain on shutdown. Before a recreate,
+coordinate with clients and check for active SSE streams and Responses
+WebSocket sessions. The container stop grace must exceed the application drain.
+An interrupted stream or Responses WebSocket that finalizes writes an
+`incomplete-*.log` file. A forced exit can leave request and response spools
+named with a shared capture ID. Preserve them for inspection. The scheduled
+archive covers `.log` and `.log.gz` files.
+
+After restart, GET `/healthz` includes `request_log_recovery` when the logger
+finds retained spools or unresolved stages, or cannot read the log directory.
+Its `retained_spools_at_startup` and `unresolved_stages_at_startup` values
+are counts from startup. When `scan_failed_at_startup` is true, the counts
+are unavailable. Use the startup warnings to locate the directory and
+preserved stages on disk. The response also includes
+`request_log_failures` when this process sees a finalization failure. The
+warning includes the request's HTTP status.
 
 ## Install and inspect
 

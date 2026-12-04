@@ -19,6 +19,7 @@ const (
 	APIResponseSourceContextKey          = "API_RESPONSE_SOURCE"
 	APIResponseCapturedContextKey        = "API_RESPONSE_CAPTURED"
 	APIWebsocketTimelineSourceContextKey = "API_WEBSOCKET_TIMELINE_SOURCE"
+	RequestLogInterruptedContextKey      = "REQUEST_LOG_INTERRUPTED"
 )
 
 // DeferredAPIRequest builds an upstream request log only when an error log needs it.
@@ -147,6 +148,13 @@ type StreamingLogDropReporter interface {
 	RecordDroppedChunks(chunks, byteCount uint64)
 }
 
+// RequestLogRecoveryStatus describes the startup scan and files still needing inspection.
+type RequestLogRecoveryStatus struct {
+	RetainedSpoolsAtStartup   int  `json:"retained_spools_at_startup"`
+	UnresolvedStagesAtStartup int  `json:"unresolved_stages_at_startup"`
+	ScanFailedAtStartup       bool `json:"scan_failed_at_startup,omitempty"`
+}
+
 // FileRequestLogger implements RequestLogger using file-based storage.
 // It provides file-based logging functionality for HTTP requests and responses.
 type FileRequestLogger struct {
@@ -159,7 +167,8 @@ type FileRequestLogger struct {
 	// errorLogsMaxFiles limits the number of error log files retained.
 	errorLogsMaxFiles int
 
-	homeEnabled bool
+	homeEnabled    bool
+	recoveryStatus RequestLogRecoveryStatus
 }
 
 // NewFileRequestLogger creates a new file-based request logger.
@@ -181,13 +190,19 @@ func NewFileRequestLogger(enabled bool, logsDir string, configDir string, errorL
 			logsDir = filepath.Join(configDir, logsDir)
 		}
 	}
-	recoverRequestLogStages(logsDir)
+	recoveryStatus := recoverRequestLogStages(logsDir)
 	return &FileRequestLogger{
 		enabled:           enabled,
 		logsDir:           logsDir,
 		errorLogsMaxFiles: errorLogsMaxFiles,
 		homeEnabled:       false,
+		recoveryStatus:    recoveryStatus,
 	}
+}
+
+// RequestLogRecoveryStatus returns the startup recovery snapshot without rescanning the log directory.
+func (l *FileRequestLogger) RequestLogRecoveryStatus() RequestLogRecoveryStatus {
+	return l.recoveryStatus
 }
 
 // IsEnabled returns whether request logging is currently enabled.

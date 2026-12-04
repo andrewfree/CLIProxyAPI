@@ -155,6 +155,10 @@ func (w *homeStreamingLogWriter) RecordDroppedChunks(chunks, byteCount uint64) {
 	w.drops.Add(chunks, byteCount)
 }
 
+func (w *homeStreamingLogWriter) SetCapturedRequestBody(body []byte) {
+	w.requestBody = body
+}
+
 func (w *homeStreamingLogWriter) WriteStatus(status int, headers map[string][]string) error {
 	if w == nil || status == 0 {
 		return nil

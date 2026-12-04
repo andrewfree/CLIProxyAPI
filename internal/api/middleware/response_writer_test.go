@@ -29,13 +29,19 @@ func TestExtractRequestBodyPrefersOverride(t *testing.T) {
 		requestInfo: &RequestInfo{Body: []byte("original-body")},
 	}
 
-	body := wrapper.extractRequestBody(c)
+	body, errExtract := wrapper.extractRequestBody(c)
+	if errExtract != nil {
+		t.Fatal(errExtract)
+	}
 	if string(body) != "original-body" {
 		t.Fatalf("request body = %q, want %q", string(body), "original-body")
 	}
 
 	c.Set(requestBodyOverrideContextKey, []byte("override-body"))
-	body = wrapper.extractRequestBody(c)
+	body, errExtract = wrapper.extractRequestBody(c)
+	if errExtract != nil {
+		t.Fatal(errExtract)
+	}
 	if string(body) != "override-body" {
 		t.Fatalf("request body = %q, want %q", string(body), "override-body")
 	}
@@ -49,7 +55,10 @@ func TestExtractRequestBodySupportsStringOverride(t *testing.T) {
 	wrapper := &ResponseWriterWrapper{body: &bytes.Buffer{}}
 	c.Set(requestBodyOverrideContextKey, "override-as-string")
 
-	body := wrapper.extractRequestBody(c)
+	body, errExtract := wrapper.extractRequestBody(c)
+	if errExtract != nil {
+		t.Fatal(errExtract)
+	}
 	if string(body) != "override-as-string" {
 		t.Fatalf("request body = %q, want %q", string(body), "override-as-string")
 	}

@@ -170,6 +170,7 @@ type deferredRequestBodyCapture struct {
 	bytesRead     int64
 	bytesCaptured int64
 	captureErr    error
+	readErr       error
 	finished      bool
 	sawEOF        bool
 	skipCapture   bool
@@ -181,7 +182,7 @@ func attachDeferredRequestBodyCapture(req *http.Request, logger logging.RequestL
 		return nil
 	}
 	contentType := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Type")))
-	skipCapture := strings.HasPrefix(contentType, "multipart/form-data") || isResponsesWebsocketUpgrade(req)
+	skipCapture := strings.HasPrefix(contentType, "multipart/form-data") || IsResponsesWebsocketUpgrade(req)
 	factory, _ := logger.(fileBodySourceFactory)
 	capture := &deferredRequestBodyCapture{
 		body:          req.Body,
@@ -201,6 +202,9 @@ func (c *deferredRequestBodyCapture) Read(payload []byte) (int, error) {
 	n, errRead := c.body.Read(payload)
 	if errRead == io.EOF {
 		c.sawEOF = true
+	} else if errRead != nil && !c.skipCapture && c.readErr == nil {
+		// A Reader can return captured bytes and the transport error together.
+		c.readErr = errRead
 	}
 	if n == 0 {
 		return n, errRead
@@ -249,7 +253,7 @@ func (c *deferredRequestBodyCapture) Read(payload []byte) (int, error) {
 			} else if writtenBuf != len(buffered) {
 				c.captureErr = io.ErrShortWrite
 			}
-			c.memBuf.Reset()
+			c.memBuf.Next(writtenBuf)
 			if c.captureErr != nil {
 				if errClose := c.file.Close(); errClose != nil {
 					c.captureErr = fmt.Errorf("%v; close capture file: %w", c.captureErr, errClose)
@@ -311,26 +315,36 @@ func (c *deferredRequestBodyCapture) Bytes() ([]byte, string, error) {
 	if c == nil || c.skipCapture {
 		return nil, "", nil
 	}
-	if errFinish := c.Finish(); errFinish != nil {
-		return nil, "", errFinish
-	}
-	if c.source != nil {
-		body, errBytes := c.source.Bytes()
-		if errBytes != nil {
-			return nil, "", errBytes
-		}
-		return body, c.statusMarker(), nil
-	}
+	errCapture := c.Finish()
 	var body []byte
-	if c.memBuf.Len() > 0 {
-		body = bytes.Clone(c.memBuf.Bytes())
+	if c.source != nil {
+		var errRead error
+		body, errRead = c.source.Bytes()
+		errCapture = errors.Join(errCapture, errRead)
 	}
-	return body, c.statusMarker(), nil
+	body = append(body, c.memBuf.Bytes()...)
+	marker := c.statusMarker()
+	if errCapture != nil {
+		if marker != "" {
+			marker += "\n"
+		}
+		marker += "[REQUEST BODY CAPTURE FAILED]"
+	}
+	if c.readErr != nil {
+		if marker != "" {
+			marker += "\n"
+		}
+		marker += requestBodyReadFailedMarker
+	}
+	return body, marker, errors.Join(errCapture, c.readErr)
 }
 
 func (c *deferredRequestBodyCapture) isComplete() bool {
 	if c == nil {
 		return true
+	}
+	if c.readErr != nil {
+		return false
 	}
 	return c.sawEOF || (c.contentLength >= 0 && c.bytesRead >= c.contentLength)
 }
@@ -384,7 +398,7 @@ func attachRequestLogSources(c *gin.Context, logger logging.RequestLogger, logge
 	if source, errSource := factory.NewFileBodySource("api-response"); errSource == nil {
 		c.Set(logging.APIResponseSourceContextKey, source)
 	}
-	if !isResponsesWebsocketUpgrade(c.Request) {
+	if !IsResponsesWebsocketUpgrade(c.Request) {
 		return
 	}
 	if source, errSource := factory.NewFileBodySource("websocket-timeline"); errSource == nil {
@@ -402,17 +416,7 @@ func shouldSkipMethodForRequestLogging(req *http.Request) bool {
 	if req.Method != http.MethodGet {
 		return false
 	}
-	return !isResponsesWebsocketUpgrade(req)
-}
-
-func isResponsesWebsocketUpgrade(req *http.Request) bool {
-	if req == nil || req.URL == nil {
-		return false
-	}
-	if req.URL.Path != "/v1/responses" && req.URL.Path != "/backend-api/codex/responses" {
-		return false
-	}
-	return strings.EqualFold(strings.TrimSpace(req.Header.Get("Upgrade")), "websocket")
+	return !IsResponsesWebsocketUpgrade(req)
 }
 
 func shouldCaptureRequestBody(loggerEnabled bool, req *http.Request) bool {
@@ -463,11 +467,7 @@ func captureRequestInfoBody(c *gin.Context, info *RequestInfo) error {
 	if c == nil || c.Request == nil || c.Request.Body == nil || info == nil {
 		return nil
 	}
-	bodyBytes, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		return err
-	}
-	c.Request.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+	bodyBytes, errRead := io.ReadAll(c.Request.Body)
 	// The decoded body is bounded even when no max-request-body-bytes is configured:
 	// a small zstd body can expand to gigabytes.
 	maxBytes := c.GetInt64("maxRequestBodyBytes")
@@ -475,6 +475,11 @@ func captureRequestInfoBody(c *gin.Context, info *RequestInfo) error {
 		maxBytes = maxDeferredErrorRequestBodyBytes
 	}
 	info.Body = decodeCapturedRequestBodyForLogWithLimit(bodyBytes, c.Request.Header.Get("Content-Encoding"), maxBytes)
+	if errRead != nil {
+		info.bodyReadErr = errRead
+		return errRead
+	}
+	c.Request.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
 	return nil
 }
 

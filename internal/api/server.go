@@ -43,7 +43,8 @@ type Server struct {
 	engine *gin.Engine
 
 	// server is the underlying HTTP server.
-	server *http.Server
+	server                     *http.Server
+	responsesWebsocketShutdown responsesWebsocketShutdown
 
 	// muxBaseListener is the shared TCP listener used to serve both HTTP and Redis protocol traffic.
 	listenerMu      sync.Mutex
@@ -269,7 +270,8 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	// Create HTTP server
 	s.server = &http.Server{
 		Addr:              fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
-		Handler:           wrapUnconsumedRequestBodyHandler(engine),
+		Handler:           s.responsesWebsocketShutdown.wrap(wrapUnconsumedRequestBodyHandler(engine)),
+		ConnContext:       shutdownConnectionContext,
 		ReadHeaderTimeout: muxSniffDeadline,
 	}
 
@@ -421,6 +423,12 @@ func (s *Server) Start() error {
 //   - error: An error if the server fails to stop
 func (s *Server) Stop(ctx context.Context) error {
 	log.Debug("Stopping API server...")
+	var stopCtx context.Context
+	if ctx != nil && ctx.Err() == nil {
+		var cancel context.CancelFunc
+		stopCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
 
 	if s.keepAliveEnabled {
 		select {
@@ -436,30 +444,67 @@ func (s *Server) Stop(ctx context.Context) error {
 	s.muxBaseListener = nil
 	s.listenerMu.Unlock()
 
-	if muxHTTP != nil {
-		_ = muxHTTP.Close()
-	}
-	if muxBase != nil {
-		if errCloseBase := muxBase.Close(); errCloseBase != nil && !errors.Is(errCloseBase, net.ErrClosed) {
-			log.Debugf("failed to close shared listener: %v", errCloseBase)
+	listenersClosed := make(chan struct{})
+	go func() {
+		var closing sync.WaitGroup
+		if muxHTTP != nil {
+			closing.Go(func() { _ = muxHTTP.Close() })
 		}
-	}
+		if muxBase != nil {
+			closing.Go(func() {
+				if errCloseBase := muxBase.Close(); errCloseBase != nil && !errors.Is(errCloseBase, net.ErrClosed) {
+					log.Debugf("failed to close shared listener: %v", errCloseBase)
+				}
+			})
+		}
+		closing.Wait()
+		close(listenersClosed)
+	}()
 
 	var errCloseServer error
+	s.responsesWebsocketShutdown.beginDrain()
 	if s.server != nil {
-		if ctx != nil && ctx.Err() == nil {
-			drainCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			errDrain := s.server.Shutdown(drainCtx)
-			cancel()
+		if stopCtx != nil {
+			deadline, _ := stopCtx.Deadline()
+			drainCtx, cancelDrain := context.WithDeadline(stopCtx, shutdownGraceDeadline(deadline))
+			httpDrained := make(chan error, 1)
+			go func() { httpDrained <- s.server.Shutdown(drainCtx) }()
+			errHandlerDrain := s.responsesWebsocketShutdown.wait(drainCtx)
+			var errDrain error
+			select {
+			case errDrain = <-httpDrained:
+			case <-drainCtx.Done():
+				errDrain = drainCtx.Err()
+			}
+			if errDrain == nil {
+				errDrain = errHandlerDrain
+			}
+			cancelDrain()
 			if errDrain != nil {
 				log.WithError(errDrain).Warn("HTTP shutdown drain did not finish; closing active connections")
-				errCloseServer = s.server.Close()
+				s.responsesWebsocketShutdown.forceClose()
+				closed := make(chan error, 1)
+				go func() { closed <- s.server.Close() }()
+				_ = s.responsesWebsocketShutdown.wait(stopCtx)
+				select {
+				case errCloseServer = <-closed:
+				case <-stopCtx.Done():
+				}
 			}
 		} else {
-			errCloseServer = s.server.Close()
+			s.responsesWebsocketShutdown.forceClose()
+			// Caller cancellation requests immediate closure without waiting on
+			// a transport Close that may itself block.
+			go func() { _ = s.server.Close() }()
 		}
 		if errors.Is(errCloseServer, http.ErrServerClosed) || errors.Is(errCloseServer, net.ErrClosed) {
 			errCloseServer = nil
+		}
+	}
+	if stopCtx != nil {
+		select {
+		case <-listenersClosed:
+		case <-stopCtx.Done():
 		}
 	}
 	if s.codexLiveHandler != nil {

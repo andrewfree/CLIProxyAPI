@@ -53,6 +53,14 @@ func (s *Server) setupRoutes() {
 		if failures := s.requestLogFailures.Load(); failures != 0 {
 			status["request_log_failures"] = failures
 		}
+		if logger, ok := s.requestLogger.(interface {
+			RequestLogRecoveryStatus() logging.RequestLogRecoveryStatus
+		}); ok {
+			recovery := logger.RequestLogRecoveryStatus()
+			if recovery != (logging.RequestLogRecoveryStatus{}) {
+				status["request_log_recovery"] = recovery
+			}
+		}
 		c.JSON(http.StatusOK, status)
 	}
 	s.engine.GET("/healthz", healthzHandler)
