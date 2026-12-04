@@ -272,6 +272,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 				preserveErrorEvent := responseStarted && duplex
 				if eventType == wsEventTypeError && preserveErrorEvent {
 					// A queued create can fail while another response is still running.
+					// An error without an ID cannot end the active response during drain.
 					if responsesWebsocketFailureMatchesResponse(payloads[i], activeResponseID) {
 						turnEnded = true
 					}

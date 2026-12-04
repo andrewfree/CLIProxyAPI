@@ -63,7 +63,8 @@ type FileStreamingLogWriter struct {
 	// statusWritten indicates whether a non-zero status was recorded.
 	statusWritten bool
 
-	incomplete bool
+	incomplete        bool
+	requestIncomplete bool
 
 	// responseHeaders stores the response headers.
 	responseHeaders map[string][]string
@@ -248,7 +249,7 @@ func (w *FileStreamingLogWriter) Close() error {
 
 	filename := w.logFilename
 	chunks, _ := w.drops.Counts()
-	if spoolErr != nil || chunks > 0 || w.incomplete {
+	if spoolErr != nil || chunks > 0 || w.incomplete || w.requestIncomplete {
 		filename = incompleteLogName(filename)
 	}
 	path, errPublish := writeClosedRequestLog(w.logsDir, filename, func(logFile *os.File) error {
@@ -267,9 +268,24 @@ func (w *FileStreamingLogWriter) MarkIncomplete() {
 	w.incomplete = true
 }
 
+// MarkRequestBodyIncomplete marks capture quality without implying the response was interrupted.
+func (w *FileStreamingLogWriter) MarkRequestBodyIncomplete() {
+	w.requestIncomplete = true
+}
+
 // SetCapturedRequestBody replaces the request snapshot used for final assembly.
 func (w *FileStreamingLogWriter) SetCapturedRequestBody(body []byte) {
 	w.capturedRequestBody = body
+}
+
+// AppendCapturedRequestBodyMarker keeps the staged request when its source cannot be reread.
+func (w *FileStreamingLogWriter) AppendCapturedRequestBodyMarker(marker string) error {
+	body, errRead := os.ReadFile(w.requestBodyPath)
+	if errRead != nil {
+		return fmt.Errorf("reread staged request body: %w", errRead)
+	}
+	w.capturedRequestBody = bytes.Join([][]byte{body, []byte(marker)}, []byte("\n"))
+	return nil
 }
 
 // Discard stops the streaming writer and removes temporary files without creating a final log file.

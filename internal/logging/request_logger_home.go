@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -19,6 +20,14 @@ type homeRequestLogClient interface {
 var currentHomeRequestLogClient = func() homeRequestLogClient {
 	return home.Current()
 }
+
+var errHomeRequestLogUnavailable = errors.New("Home request log receiver is unavailable")
+
+type unavailableHomeStreamingLogWriter struct{ NoOpStreamingLogWriter }
+
+func (*unavailableHomeStreamingLogWriter) Close() error { return errHomeRequestLogUnavailable }
+
+func (*unavailableHomeStreamingLogWriter) Discard() error { return nil }
 
 type homeRequestLogPayload struct {
 	Headers    map[string][]string `json:"headers,omitempty"`
@@ -55,7 +64,7 @@ func (l *FileRequestLogger) forwardRequestLogToHome(ctx context.Context, headers
 	}
 	client := currentHomeRequestLogClient()
 	if client == nil || !client.HeartbeatOK() {
-		return nil
+		return errHomeRequestLogUnavailable
 	}
 	payload := homeRequestLogPayload{
 		Headers:    cloneHeaders(headers),
@@ -159,6 +168,11 @@ func (w *homeStreamingLogWriter) SetCapturedRequestBody(body []byte) {
 	w.requestBody = body
 }
 
+func (w *homeStreamingLogWriter) AppendCapturedRequestBodyMarker(marker string) error {
+	w.requestBody = bytes.Join([][]byte{w.requestBody, []byte(marker)}, []byte("\n"))
+	return nil
+}
+
 func (w *homeStreamingLogWriter) WriteStatus(status int, headers map[string][]string) error {
 	if w == nil || status == 0 {
 		return nil
@@ -231,7 +245,7 @@ func (w *homeStreamingLogWriter) Close() error {
 
 	client := currentHomeRequestLogClient()
 	if client == nil || !client.HeartbeatOK() {
-		return nil
+		return errHomeRequestLogUnavailable
 	}
 
 	responsePayload := w.responseBody.Bytes()

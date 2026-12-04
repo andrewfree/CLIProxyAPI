@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -39,7 +40,8 @@ func testCaptureSpoolWriteFailure(t *testing.T, dir string, logger interface {
 }) {
 	t.Helper()
 	engine := gin.New()
-	engine.Use(RequestLoggingMiddleware(logger))
+	var failures atomic.Uint64
+	engine.Use(RequestLoggingMiddlewareWithFailureCount(logger, &failures))
 	const retained = "captured before the spool failed"
 	var partPath string
 	engine.POST("/body-capture-fixture", func(c *gin.Context) {
@@ -73,6 +75,9 @@ func testCaptureSpoolWriteFailure(t *testing.T, dir string, logger interface {
 	}
 	if data, err := os.ReadFile(partPath); err != nil || string(data) != retained {
 		t.Errorf("retained body part = %q, %v", data, err)
+	}
+	if failures.Load() != 1 {
+		t.Errorf("logging failures = %d, want 1 for the spool write error", failures.Load())
 	}
 	logs, err := filepath.Glob(filepath.Join(dir, "*.log"))
 	if err != nil || len(logs) != 1 || !strings.HasPrefix(filepath.Base(logs[0]), "incomplete-") {
@@ -110,7 +115,8 @@ func TestRequestReadFailurePublishesIncompleteLog(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			engine := gin.New()
-			engine.Use(RequestLoggingMiddleware(logging.NewFileRequestLogger(tc.fullLogging, dir, "", 0)))
+			var failures atomic.Uint64
+			engine.Use(RequestLoggingMiddlewareWithFailureCount(logging.NewFileRequestLogger(tc.fullLogging, dir, "", 0), &failures))
 			const prefix = "captured prefix before transport failure"
 			engine.POST("/body", func(c *gin.Context) {
 				if tc.streamFirst {
@@ -137,6 +143,9 @@ func TestRequestReadFailurePublishesIncompleteLog(t *testing.T) {
 			if response.Code != http.StatusBadRequest || response.Body.String() != "fixture rejected the request" {
 				t.Fatalf("HTTP response = %d %q", response.Code, response.Body.String())
 			}
+			if failures.Load() != 0 {
+				t.Errorf("logging failures = %d despite successful incomplete publication", failures.Load())
+			}
 			logs, err := filepath.Glob(filepath.Join(dir, "*.log"))
 			if err != nil || len(logs) != 1 {
 				t.Fatalf("expected one error log, got %v (%v)", logs, err)
@@ -152,6 +161,78 @@ func TestRequestReadFailurePublishesIncompleteLog(t *testing.T) {
 				t.Errorf("partial log lost the captured bytes or read failure marker: %q", data)
 			}
 		})
+	}
+}
+
+func TestOversizedChunkedUploadKeepsPrefixWithoutLoggingFailure(t *testing.T) {
+	dir := t.TempDir()
+	var failures atomic.Uint64
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) {
+		c.Set("maxRequestBodyBytes", int64(16))
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16)
+		c.Next()
+	})
+	engine.Use(RequestLoggingMiddlewareWithFailureCount(logging.NewFileRequestLogger(true, dir, "", 0), &failures))
+	engine.POST("/upload", func(c *gin.Context) { CaptureAuthenticatedRequestBody(c) })
+	const prefix = "0123456789abcdef"
+	request := httptest.NewRequest(http.MethodPost, "/upload", io.NopCloser(strings.NewReader(prefix+"unread destination")))
+	request.ContentLength = -1
+	response := httptest.NewRecorder()
+	engine.ServeHTTP(response, request)
+
+	if response.Code != http.StatusRequestEntityTooLarge || failures.Load() != 0 {
+		t.Errorf("response status %d, logging failures %d, want 413 and zero", response.Code, failures.Load())
+	}
+	assertIncompleteRequestLog(t, dir, prefix, requestBodyReadFailedMarker)
+}
+
+func TestStreamingRequestLogRetainsChunkedPrefixWithoutEOF(t *testing.T) {
+	dir := t.TempDir()
+	var failures atomic.Uint64
+	engine := gin.New()
+	engine.Use(RequestLoggingMiddlewareWithFailureCount(logging.NewFileRequestLogger(true, dir, "", 0), &failures))
+	const prefix = "captured before headers "
+	const suffix = "captured after headers"
+	engine.POST("/stream", func(c *gin.Context) {
+		if _, err := io.ReadFull(c.Request.Body, make([]byte, len(prefix))); err != nil {
+			t.Fatal(err)
+		}
+		c.Header("Content-Type", "text/event-stream")
+		c.Status(http.StatusOK)
+		if _, err := io.ReadFull(c.Request.Body, make([]byte, len(suffix))); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = c.Writer.WriteString("data: done\n\n")
+	})
+	request := httptest.NewRequest(http.MethodPost, "/stream", io.NopCloser(strings.NewReader(prefix+suffix+" unread")))
+	request.ContentLength = -1
+	response := httptest.NewRecorder()
+	engine.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || response.Body.String() != "data: done\n\n" || failures.Load() != 0 {
+		t.Errorf("response %d %q, logging failures %d", response.Code, response.Body.String(), failures.Load())
+	}
+	assertIncompleteRequestLog(t, dir, prefix+suffix, "from an unknown-length body]")
+}
+
+func assertIncompleteRequestLog(t *testing.T, dir, prefix, marker string) {
+	t.Helper()
+	logs, err := filepath.Glob(filepath.Join(dir, "*.log"))
+	if err != nil || len(logs) != 1 {
+		t.Fatalf("expected one log, got %v (%v)", logs, err)
+	}
+	body, err := os.ReadFile(logs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), prefix) || !strings.Contains(string(body), marker) {
+		t.Errorf("request log omitted available bytes or marker: %q", body)
+	}
+	if strings.Contains(string(body), "[RESPONSE STREAM INTERRUPTED]") {
+		t.Errorf("request-only interruption also marked the response interrupted: %q", body)
+	}
+	if !strings.HasPrefix(filepath.Base(logs[0]), "incomplete-") {
+		t.Errorf("request log claims a complete capture: %s", filepath.Base(logs[0]))
 	}
 }
 
