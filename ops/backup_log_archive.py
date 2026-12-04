@@ -22,6 +22,8 @@ The backup needs only the public recipient. `--check` re-hashes each committed
 ciphertext against its .sha256 without any key. `--verify --identity FILE`
 decrypts each committed part with the private key, checks the ciphertext and
 every member, and publishes <day>.partNN.verified.json as a restore receipt.
+It also records the proof under .backup-restore-inventory on Storage so a
+health check can detect the loss of a whole part from the backup volume.
 """
 
 from __future__ import annotations
@@ -56,6 +58,8 @@ MANIFEST_LINE = re.compile(r"^([0-9a-f]{64})  (requests/(\d{4})/(\d{2})/(\d{2})/
 PART_NAME = re.compile(r"^(\d{4}-\d{2}-\d{2})\.part(\d{2,})\.")
 PART_EVIDENCE = re.compile(r"^(\d{4}-\d{2}-\d{2}\.part\d{2,})\.(?:sha256(?:\.retired)?|verified(?:\.json)?)$")
 RESTORE_RECEIPT_SUFFIX = ".verified.json"
+RESTORE_INVENTORY_DIR = ".backup-restore-inventory"
+CIPHERTEXT_CACHE_SUFFIX = ".ciphertext-state.json"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 RECIPIENT = re.compile(r"^age1[0-9a-z]{58}$")
 RUN_ERRORS = (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError)
@@ -110,8 +114,26 @@ def known_parts(backup_root: Path, day: str | None = None) -> list[Path]:
     """Find witnessed publications, including parts that lost their marker."""
     pattern = "*.part*.*" if day is None else f"{day}.part*.*"
     names = {match[1] for path in backup_root.glob(pattern) if (match := PART_EVIDENCE.fullmatch(path.name))}
-    return sorted((backup_root / name for name in names),
-                  key=lambda base: (base.name.split(".part")[0], int(base.name.split(".part")[1])))
+    return sorted((backup_root / name for name in names), key=part_order)
+
+
+def part_order(base: Path) -> tuple[str, int]:
+    day, number = base.name.split(".part")
+    return day, int(number)
+
+
+def inventory_parts(archive_root: Path) -> dict[str, Path]:
+    """Read expected part names off Storage, including names gone from Innie."""
+    directory = archive_root / RESTORE_INVENTORY_DIR
+    try:
+        return {match[1]: path for path in directory.iterdir()
+                if path.name.endswith(RESTORE_RECEIPT_SUFFIX) and (match := PART_EVIDENCE.fullmatch(path.name))}
+    except FileNotFoundError:
+        # A legacy archive may have no inventory. An unavailable archive must
+        # not appear to have an empty inventory.
+        if not archive_root.is_dir():
+            raise
+        return {}
 
 
 def published_parts(backup_root: Path, day: str) -> list[Path]:
@@ -135,11 +157,13 @@ def committed_parts(backup_root: Path, day: str) -> list[Path]:
     return parts
 
 
-def next_part_number(backup_root: Path, day: str) -> int:
+def next_part_number(config: Config, day: str) -> int:
     """One above every part number in use, committed or not, so no file is reused."""
-    numbers = [int(m.group(2)) for p in backup_root.glob(f"{day}.part*")
-               if (m := PART_NAME.match(p.name))]
-    return max(numbers, default=0) + 1
+    parts = (p.name for p in config.backup_root.glob(f"{day}.part*"))
+    present = (int(m[2]) for name in parts if (m := PART_NAME.match(name)))
+    historical = (int(name.split(".part")[1]) for name in inventory_parts(config.archive_root)
+                  if name.startswith(f"{day}.part"))
+    return max(max(present, default=0), max(historical, default=0)) + 1
 
 
 def read_members(base: Path) -> list[tuple[str, str]]:
@@ -294,7 +318,7 @@ def write_part(config: Config, day: str, members: list[tuple[str, str]]) -> Path
     step fails or the run is interrupted, because an archive run may already
     have removed Mac copies on its strength.
     """
-    base = config.backup_root / f"{day}.part{next_part_number(config.backup_root, day):02d}"
+    base = config.backup_root / f"{day}.part{next_part_number(config, day):02d}"
     cipher = Path(str(base) + ".tar.zst.age")
     partial = Path(str(cipher) + ".partial")
     marker = Path(str(base) + ".sha256")
@@ -421,7 +445,7 @@ def verify_part(config: Config, base: Path, identity: Path) -> RestoreReceipt:
     if found != {relative: digest for digest, relative in members}:
         raise BackupError(f"{base.name} members differ from its .members list")
     receipt = RestoreReceipt(recorded, before, found)
-    publish_restore_receipt(base, receipt)
+    publish_restore_receipt(config, base, receipt)
     return receipt
 
 
@@ -445,17 +469,22 @@ def check_part(base: Path) -> tuple[str, list[tuple[str, str]]]:
 
 
 def read_restore_receipt(base: Path) -> RestoreReceipt | None:
-    path = Path(f"{base}{RESTORE_RECEIPT_SUFFIX}")
+    return read_receipt(Path(f"{base}{RESTORE_RECEIPT_SUFFIX}"), base.name)
+
+
+def read_receipt(path: Path, part: str) -> RestoreReceipt | None:
     try:
         with open_regular(path) as stream:
             record = json.load(stream)
     except FileNotFoundError:
         return None
+    except (ValueError, RecursionError) as error:
+        raise BackupError(f"{path} has an invalid restore receipt: {error}") from error
     if (not isinstance(record, dict) or type(record.get("version")) is not int
-            or record["version"] != 1 or record.get("part") != base.name):
+            or record["version"] != 1 or record.get("part") != part):
         raise BackupError(f"{path.name} has an invalid restore receipt")
     digest, state, members = (record.get(key) for key in ("ciphertext_sha256", "ciphertext_state", "members"))
-    day = PART_NAME.match(base.name + ".")[1].replace("-", "/")
+    day = PART_NAME.match(part + ".")[1].replace("-", "/")
     if (not isinstance(digest, str) or not SHA256.fullmatch(digest)
             or not isinstance(state, list) or len(state) != 5 or any(type(value) is not int for value in state)
             or not isinstance(members, dict) or not members
@@ -472,13 +501,10 @@ def confirm_restore_receipt(base: Path, receipt: RestoreReceipt, metadata: tuple
         raise BackupError(f"{base.name} does not match its restore receipt")
 
 
-def publish_restore_receipt(base: Path, receipt: RestoreReceipt) -> None:
+def publish_restore_receipt(config: Config, base: Path, receipt: RestoreReceipt) -> None:
     path = Path(f"{base}{RESTORE_RECEIPT_SUFFIX}")
     existing = read_restore_receipt(base)
-    if existing is not None:
-        if (existing.ciphertext_sha256, existing.members) != (receipt.ciphertext_sha256, receipt.members):
-            raise BackupError(f"{path.name} belongs to different contents")
-        return
+    confirm_same_receipt(path, existing, receipt)
     record = {
         "version": 1,
         "part": base.name,
@@ -487,18 +513,68 @@ def publish_restore_receipt(base: Path, receipt: RestoreReceipt) -> None:
         "ciphertext_state": receipt.ciphertext_state,
         "members": receipt.members,
     }
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=base.parent,
-                                     prefix=f".{base.name}.verify-", delete=False) as stream:
+    # Keep the independently durable record before issuing a receipt that
+    # the prune job on this host can use.
+    inventory = config.archive_root / RESTORE_INVENTORY_DIR
+    inventory.mkdir(mode=0o700, exist_ok=True)
+    fsync_path(inventory.parent, strict=True)
+    expected = inventory / path.name
+    historical = read_receipt(expected, base.name)
+    confirm_same_receipt(expected, historical, receipt)
+    if historical is None:
+        write_json(expected, record)
+    else:
+        fsync_path(inventory, strict=True)
+    if existing is None:
+        write_json(path, record)
+    elif existing.ciphertext_state[1:] != receipt.ciphertext_state[1:]:
+        cache_ciphertext_state(base, receipt.ciphertext_sha256, receipt.ciphertext_state)
+
+
+def confirm_same_receipt(path: Path, existing: RestoreReceipt | None, receipt: RestoreReceipt) -> None:
+    if existing is not None and ((existing.ciphertext_sha256, existing.members)
+                                 != (receipt.ciphertext_sha256, receipt.members)):
+        raise BackupError(f"{path} belongs to different contents")
+
+
+def write_json(path: Path, record: dict, *, replace: bool = False) -> None:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     prefix=f".{path.name}-", delete=False) as stream:
         partial = Path(stream.name)
         try:
             json.dump(record, stream, sort_keys=True)
             stream.write("\n")
             stream.flush()
-            fsync_path(partial, strict=True)
-            os.link(partial, path)
-            fsync_path(path.parent, strict=True)
+            fsync_path(partial, strict=not replace)
+            if replace:
+                os.replace(partial, path)
+            else:
+                os.link(partial, path)
+            fsync_path(path.parent, strict=not replace)
         finally:
             partial.unlink(missing_ok=True)
+
+
+def ciphertext_cache_record(digest: str, state: tuple[int, int, int, int, int]) -> dict:
+    return {"ciphertext_sha256": digest, "ciphertext_state": list(state)}
+
+
+def cached_ciphertext_matches(base: Path, digest: str, state: tuple[int, int, int, int, int]) -> bool:
+    try:
+        with open_regular(Path(f"{base}{CIPHERTEXT_CACHE_SUFFIX}")) as stream:
+            return json.load(stream) == ciphertext_cache_record(digest, state)
+    except FileNotFoundError:
+        return False
+    except (BackupError, OSError, ValueError, RecursionError) as error:
+        log.warning("Ignoring the ciphertext state cache for %s: %s", base.name, error)
+        return False
+
+
+def cache_ciphertext_state(base: Path, digest: str, state: tuple[int, int, int, int, int]) -> None:
+    try:
+        write_json(Path(f"{base}{CIPHERTEXT_CACHE_SUFFIX}"), ciphertext_cache_record(digest, state), replace=True)
+    except OSError as error:
+        log.warning("Could not cache the checked ciphertext state for %s: %s", base.name, error)
 
 
 def prepare_destination(config: Config, create: bool) -> None:
@@ -524,8 +600,15 @@ def committed_members_for_backup(root: Path, day: str) -> set[tuple[str, str]]:
                 cipher = Path(f"{base}.tar.zst.age")
                 # This identity only skips duplicate packing. A prune reads
                 # the complete current ciphertext even when it fits.
-                if file_state(cipher.lstat())[1:] != receipt.ciphertext_state[1:]:
-                    check_part(base)
+                status = cipher.lstat()
+                if not S_ISREG(status.st_mode):
+                    raise BackupError(f"{cipher.name} is not a regular file")
+                state = file_state(status)
+                if (state[1:] != receipt.ciphertext_state[1:]
+                        and not cached_ciphertext_matches(base, receipt.ciphertext_sha256, state)):
+                    if check_part(base) != metadata or file_state(cipher.lstat()) != state:
+                        raise BackupError(f"{base.name} changed during the ciphertext check")
+                    cache_ciphertext_state(base, receipt.ciphertext_sha256, state)
             done.update(metadata[1])
         except (BackupError, *RUN_ERRORS) as error:
             log.warning("Will repack available members of %s: %s", base.name, error)
@@ -574,14 +657,27 @@ def audit_parts(config: Config, days: Iterable[str] | None, *, identity: Path | 
     count = 0
     restored: set[tuple[str, str]] = set()
     damaged: list[tuple[Path, RestoreReceipt | None, str]] = []
-    for base in known_parts(config.backup_root):
+    present = set(known_parts(config.backup_root))
+    inventory = inventory_parts(config.archive_root)
+    expected = {config.backup_root / name for name in inventory}
+    for base in sorted(present | expected, key=part_order):
         day = PART_NAME.match(base.name + ".")[1]
         if wanted and day not in wanted:
             continue
         seen.add(day)
         receipt = None
         try:
-            receipt = read_restore_receipt(base)
+            if base in expected:
+                receipt = read_receipt(inventory[base.name], base.name)
+                if receipt is None:
+                    raise BackupError(f"{base.name} disappeared from the restore inventory")
+            if base not in present:
+                raise BackupError(f"{base.name} is missing from the backup directory")
+            local_receipt = read_restore_receipt(base)
+            if receipt is not None:
+                confirm_same_receipt(base, local_receipt, receipt)
+            else:
+                receipt = local_receipt
             if identity is not None:
                 receipt = verify_part(config, base, identity)
             else:
@@ -626,12 +722,18 @@ def check_all(config: Config, days: Iterable[str] | None = None) -> dict:
 def repack_part(config: Config, name: str) -> dict:
     """Write a replacement from Storage without removing or editing the damaged part."""
     match = PART_NAME.fullmatch(name + ".")
-    if match is None or config.backup_root / name not in known_parts(config.backup_root, match[1]):
+    base = config.backup_root / name
+    if match is None or (base not in known_parts(config.backup_root, match[1])
+                         and name not in inventory_parts(config.archive_root)):
         raise BackupError("repack needs the name of a known part, such as YYYY-MM-DD.part01")
     if not RECIPIENT.fullmatch(config.recipient):
         raise BackupError("the age recipient is missing or malformed")
     day = match[1]
-    receipt = read_restore_receipt(config.backup_root / name)
+    try:
+        receipt = read_restore_receipt(base)
+    except (BackupError, OSError, ValueError) as error:
+        log.warning("Cannot read the restore receipt for %s: %s. Repacking from the Storage manifest", name, error)
+        receipt = None
     if receipt is None:
         members = manifest_by_day(config.archive_root).get(day, [])
     else:

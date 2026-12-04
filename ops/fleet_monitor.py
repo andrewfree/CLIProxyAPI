@@ -285,7 +285,12 @@ def will_down_message(will, mac):
 
 
 def archive_storage_capacity(root, now):
-    reading = read_json(fleet_mac.storage_capacity_path(root), None)
+    sample_path = fleet_mac.storage_capacity_path(root)
+    try:
+        reading = read_json(sample_path, None)
+    except (OSError, ValueError, RecursionError) as error:
+        print(f"Fleet monitor could not read {sample_path.name} ({type(error).__name__}).", file=sys.stderr)
+        return None
     if not isinstance(reading, dict):
         return None
     checked = probes.timestamp(reading.get("checked_at"))

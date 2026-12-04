@@ -1,5 +1,6 @@
 from contextlib import redirect_stderr
 from dataclasses import replace
+import errno
 import hashlib
 import io
 import logging
@@ -1042,6 +1043,60 @@ class LogArchiverTest(unittest.TestCase):
         self.assertEqual(damaged.read_bytes(), b"old part")
         self.assertFalse(healthy.exists())
 
+    def test_scheduled_prune_hashes_only_the_selected_indexed_part(self) -> None:
+        sources = [
+            self.write_log(f"log{index}-closed--2026-11-24T120000-12345678.log",
+                           f"sample log {index}".encode(), age_seconds=7_200 + 86_400 * index)
+            for index in range(4)
+        ]
+        self.assertEqual(self.archiver(prune=False).run().archived, 4)
+        self.back_up()
+        cursor = self.index.parent / "archive-prune-cursor.json"
+        parts = sorted(path.with_suffix("") for path in self.backup.glob("*.sha256"))
+
+        for source, part in zip(reversed(sources), parts, strict=True):
+            with self.subTest(part=part.name):
+                job = self.archiver(prune_cursor=cursor)
+                destination = job._destination_for(source)
+                with (patch.object(LogArchiver, "_sha256", wraps=LogArchiver._sha256) as sha256,
+                      patch.object(archive_logs, "check_part", wraps=archive_logs.check_part) as check):
+                    result = job.run()
+
+                check.assert_called_once_with(part)
+                self.assertEqual([call.args[0] for call in sha256.call_args_list], [source, destination])
+                self.assertEqual((result.pruned, result.failures), (1, 0))
+                self.assertFalse(source.exists())
+
+    def test_scheduled_prune_rotates_when_cursor_writes_fail(self) -> None:
+        damaged = self.write_log("damaged-closed--2026-11-24T120000-12345678.log",
+                                 b"old part", age_seconds=7_200 + 86_400)
+        healthy = self.write_log("healthy-closed--2026-11-24T120000-12345678.log",
+                                 b"newer part", age_seconds=7_200)
+        self.assertEqual(self.archiver(prune=False).run().archived, 2)
+        self.back_up()
+        first, second = sorted(path.with_suffix("") for path in self.backup.glob("*.sha256"))
+        Path(f"{first}.tar.zst.age").write_bytes(b"damaged test ciphertext")
+        cursor = self.index.parent / "archive-prune-cursor.json"
+
+        with (patch.object(archive_logs.fleet_mac, "write_json", side_effect=OSError(errno.ENOSPC, "cursor disk full")),
+              patch.object(archive_logs, "check_part", wraps=archive_logs.check_part) as check,
+              patch.object(LogArchiver, "_sha256", wraps=LogArchiver._sha256) as sha256,
+              self.assertLogs(self.logger, "WARNING") as logs):
+            first_result = self.archiver(prune_cursor=cursor).run()
+            self.assertTrue(healthy.exists())
+            self.now += 300
+            second_result = self.archiver(prune_cursor=cursor).run()
+
+        self.assertEqual([call.args[0] for call in check.call_args_list], [first, second])
+        self.assertEqual([call.args[0] for call in sha256.call_args_list if call.args[0].parent == self.source],
+                         [damaged, healthy])
+        self.assertEqual((first_result.pruned, second_result.pruned), (0, 1))
+        self.assertEqual((first_result.failures, second_result.failures), (2, 1))
+        self.assertTrue(any("Could not save the prune cursor" in line for line in logs.output))
+        self.assertEqual(damaged.read_bytes(), b"old part")
+        self.assertFalse(healthy.exists())
+        self.assertFalse(cursor.exists())
+
     def test_scheduled_prune_respects_archive_only_hold(self) -> None:
         source = self.source / "v1-responses-closed--2026-11-24T120000-12345678.log"
         source.write_bytes(b"verify exact original")
@@ -1129,7 +1184,9 @@ class DefaultDestinationTest(unittest.TestCase):
     def test_defaults_match_the_shipped_launch_agent(self):
         import plistlib
         plist_path = Path(__file__).resolve().parent / "com.rever.cliproxy-log-archive.plist"
-        environment = plistlib.loads(plist_path.read_bytes())["EnvironmentVariables"]
+        launch_agent = plistlib.loads(plist_path.read_bytes())
+        environment = launch_agent["EnvironmentVariables"]
+        self.assertEqual(archive_logs.SCHEDULE_INTERVAL_SECONDS, launch_agent["StartInterval"])
         self.assertEqual(str(archive_logs.DEFAULT_ARCHIVE_ROOT), environment["CLIPROXY_LOG_ARCHIVE_ROOT"])
         self.assertEqual(str(archive_logs.DEFAULT_MOUNT_POINT), environment["CLIPROXY_LOG_ARCHIVE_MOUNT"])
 

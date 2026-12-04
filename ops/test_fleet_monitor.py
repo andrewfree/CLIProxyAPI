@@ -4,6 +4,8 @@ from copy import deepcopy
 from datetime import date, datetime, time, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ast
+import errno
+import io
 import json
 import os
 from pathlib import Path
@@ -1048,6 +1050,52 @@ print(json.dumps(previous_day_failovers(Path(sys.argv[1]), date(2026, 11, 18))))
             self.assertIn("20.0 GB free", messages[0])
             self.assertIn("Storage log archive headroom recovered", messages[2])
             self.assertIn("Storage log archive is full", messages[3])
+
+    def test_unavailable_storage_capacity_preserves_alerts_and_health_publication(self):
+        observed = {"m5": host_report(),
+                    "will": dict(host_report(state="unreachable"), ssh_unreachable=True)}
+        deeply_nested = b"[" * 10000 + b"0" + b"]" * 10000
+        cases = (("unreadable", b"{}", "PermissionError"),
+                 ("malformed JSON", b"{", "JSONDecodeError"),
+                 ("invalid UTF-8", b"\xff", "UnicodeDecodeError"),
+                 ("excessive nesting", deeply_nested, "RecursionError"))
+        read_text = Path.read_text
+        for case, content, error_type in cases:
+            with (self.subTest(case=case), tempfile.TemporaryDirectory() as directory,
+                  patch.object(monitor, "now_utc", return_value=NOW),
+                  patch.object(monitor, "DAILY_AT", time(23, 59, 59)),
+                  patch.object(monitor, "collect_hosts", return_value=deepcopy(observed)),
+                  patch.object(monitor, "run_parity", return_value={"status": "equal"}),
+                  patch.object(monitor, "notify_message", return_value=monitor.TEXT_SENT) as notify,
+                  patch("sys.stderr", new_callable=io.StringIO) as stderr):
+                root = Path(directory)
+                capacity = fleet_mac.storage_capacity_path(root)
+                capacity.parent.mkdir(parents=True)
+                capacity.write_bytes(content)
+                storage_alert = {"active": True, "streak": 1}
+                state_path = root / "monitor-state.json"
+                monitor.write_json(state_path, {"salt": SALT, "health_alerts": {
+                    "storage-headroom": storage_alert,
+                    "will-unreachable": {"active": False, "streak": 1},
+                }})
+
+                def read_sample(file, *args, **kwargs):
+                    if case == "unreadable" and file == capacity:
+                        raise PermissionError(errno.EACCES, "fixture capacity read denied")
+                    return read_text(file, *args, **kwargs)
+
+                with patch.object(Path, "read_text", read_sample):
+                    monitor.tick(root, deepcopy(HOSTS), root, [], no_notify=False)
+
+                notify.assert_called_once_with(monitor.WILL_SSH_DOWN, [])
+                health = monitor.read_json(root / "health.json", {})
+                self.assertEqual(health["checked_at"], probe.iso(NOW))
+                self.assertEqual(health["hosts"]["will"]["reachability"], "unreachable")
+                self.assertEqual(health["last_notification"]["status"], "sent")
+                self.assertEqual(monitor.read_json(state_path, {})["health_alerts"]["storage-headroom"],
+                                 storage_alert)
+                self.assertIn(capacity.name, stderr.getvalue())
+                self.assertIn(error_type, stderr.getvalue())
 
     def test_missing_sample_does_not_rearm_threshold(self):
         state = {}
