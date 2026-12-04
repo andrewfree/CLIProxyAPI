@@ -27,10 +27,11 @@ type responsesWebsocketPinnedAuthState struct {
 }
 
 type websocketTimelineLog struct {
-	mu      sync.Mutex
-	enabled bool
-	source  *requestlogging.FileBodySource
-	builder *strings.Builder
+	mu          sync.Mutex
+	enabled     bool
+	interrupted bool
+	source      *requestlogging.FileBodySource
+	builder     *strings.Builder
 
 	currentPart       io.WriteCloser
 	currentPartHasLog bool
@@ -120,12 +121,29 @@ func (l *websocketTimelineLog) Append(eventType string, payload []byte, timestam
 	}
 }
 
+// MarkInterrupted records capture state without touching the gin context from
+// the downstream reader goroutine. SetContext transfers it after the reader exits.
+func (l *websocketTimelineLog) MarkInterrupted() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.interrupted = true
+	l.mu.Unlock()
+}
+
 func (l *websocketTimelineLog) SetContext(c *gin.Context) {
-	if l == nil || !l.enabled {
+	if l == nil {
 		return
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.interrupted {
+		c.Set(requestlogging.RequestLogInterruptedContextKey, true)
+	}
+	if !l.enabled {
+		return
+	}
 	l.closeCurrentPart()
 	if l.source != nil {
 		if l.source.HasPayload() {

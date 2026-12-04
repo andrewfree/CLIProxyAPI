@@ -200,6 +200,10 @@ func TestServerStopDrainsActiveResponsesWebsocketAndPublishesItsLog(t *testing.T
 	testStopWithResponsesWebsocket(t, "graceful")
 }
 
+func TestServerStopCapturesResponsesWebsocketInputDiscardedDuringDrain(t *testing.T) {
+	testStopWithResponsesWebsocket(t, "discarded")
+}
+
 func TestServerStopForcesResponsesWebsocketClosedOnDrainCancellation(t *testing.T) {
 	testStopWithResponsesWebsocket(t, "cancelled")
 }
@@ -325,9 +329,17 @@ func testStopWithResponsesWebsocketRoute(t *testing.T, mode, route string) {
 			t.Fatal(ctx.Err())
 		}
 	}
-	if mode == "graceful" || mode == "duplex" {
+	if mode == "discarded" || mode == "duplex" {
 		if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"shutdown-websocket-model","input":[]}`)); err != nil {
 			t.Fatal(err)
+		}
+		// The interrupt bypasses the create queue. Its rejection proves the
+		// reader observed the preceding frame before completion tears it down.
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.interrupt"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if _, payload, err := conn.ReadMessage(); err != nil || !strings.Contains(string(payload), `"type":"error"`) {
+			t.Fatalf("interrupt rejection = %s, %v", payload, err)
 		}
 	}
 	if force && !deadlineForce {
@@ -397,10 +409,11 @@ func testStopWithResponsesWebsocketRoute(t *testing.T, mode, route string) {
 		}
 	}
 	pattern, marker := "*-closed--*.log", "response.completed"
-	if force {
+	interrupted := force || mode == "duplex" || mode == "discarded"
+	if interrupted {
 		pattern, marker = "incomplete-*.log", "[RESPONSE WEBSOCKET INTERRUPTED]"
 		if files, _ := filepath.Glob(filepath.Join(dir, "*-closed--*.log")); len(files) != 0 {
-			t.Fatalf("forced WebSocket published as closed: %v", files)
+			t.Fatalf("interrupted WebSocket published as closed: %v", files)
 		}
 	}
 	files, _ := filepath.Glob(filepath.Join(dir, pattern))
@@ -410,6 +423,11 @@ func testStopWithResponsesWebsocketRoute(t *testing.T, mode, route string) {
 	capture, err := os.ReadFile(files[0])
 	if err != nil || (mode != "idle" && (!strings.Contains(string(capture), "response.created") || !strings.Contains(string(capture), marker))) {
 		t.Fatalf("WebSocket capture = %s, %v", capture, err)
+	}
+	if mode == "duplex" || mode == "discarded" {
+		if !strings.Contains(string(capture), "response.completed") || !strings.Contains(string(capture), "request.discarded") {
+			t.Fatalf("shutdown capture lost completion or discarded-frame diagnostic: %s", capture)
+		}
 	}
 }
 

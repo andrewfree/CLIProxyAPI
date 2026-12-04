@@ -194,17 +194,43 @@ func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelCause
 				}
 			}
 			if responsesWebsocketIsDraining(ctx) {
+				appendResponsesWebsocketDiscardDiagnostic(timeline, payload)
 				continue
 			}
 			message := cliproxyexecutor.WebsocketInput{Payload: payload, Epoch: msgEpoch}
 			select {
 			case input <- message:
+			case <-responsesWebsocketDraining(ctx):
+				appendResponsesWebsocketDiscardDiagnostic(timeline, payload)
 			case <-ctx.Done():
+				if responsesWebsocketIsDraining(ctx) {
+					appendResponsesWebsocketDiscardDiagnostic(timeline, payload)
+				}
 				return
 			}
 		}
 	}()
 	return input, done
+}
+
+func appendResponsesWebsocketDiscardDiagnostic(timeline websocketTimelineAppender, payload []byte) {
+	if marker, ok := timeline.(interface{ MarkInterrupted() }); ok {
+		marker.MarkInterrupted()
+	}
+	if timeline == nil {
+		return
+	}
+	// A type field is client-controlled too. Only known protocol names are
+	// useful here; arbitrary values, IDs and business input must stay out.
+	eventType := "unknown"
+	switch value := ojson.GetBytesNoCopy(payload, "type").String(); value {
+	case "response.create", "response.append", "response.steer":
+		eventType = value
+	}
+	doc := ojson.NewDoc([]byte(`{"type":"unknown","bytes":0,"outcome":"dropped_server_shutdown"}`))
+	_ = doc.Set("type", eventType)
+	_ = doc.Set("bytes", len(payload))
+	timeline.Append("request.discarded", doc.Bytes(), time.Now())
 }
 
 func appendResponsesInterruptDiagnostic(timeline websocketTimelineAppender, payload []byte, outcome string) {

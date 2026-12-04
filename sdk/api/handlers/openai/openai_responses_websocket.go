@@ -527,6 +527,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	defer func() {
 		releaseResponsesWebsocketToolCaches(downstreamSessionKey)
 		if wsTerminateErr != nil {
+			if errors.Is(wsTerminateErr, ErrResponsesWebsocketShutdown) {
+				wsTimelineLog.MarkInterrupted()
+			}
 			appendWebsocketTimelineDisconnect(wsTimelineLog, wsTerminateErr, time.Now())
 			// log.Infof("responses websocket: session closing id=%s reason=%v", passthroughSessionID, wsTerminateErr)
 		} else {
@@ -548,6 +551,16 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		}
 		// Finish control-frame diagnostics before snapshotting the timeline.
 		<-inputDone
+		if responsesWebsocketIsDraining(socketCtx) {
+			// The closed reader has stopped enqueueing, and the stream was
+			// cancelled before teardown. Record every retained frame that the
+			// handler or duplex executor did not consume before shutdown.
+			for message := range input {
+				if message.Err == nil {
+					appendResponsesWebsocketDiscardDiagnostic(wsTimelineLog, message.Payload)
+				}
+			}
+		}
 		wsTimelineLog.SetContext(c)
 	}()
 
@@ -640,6 +653,10 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		case <-socketCtx.Done():
 			errReadMessage = context.Cause(socketCtx)
 		case <-responsesWebsocketDraining(socketCtx):
+			return
+		}
+		if errReadMessage == nil && responsesWebsocketIsDraining(socketCtx) {
+			appendResponsesWebsocketDiscardDiagnostic(wsTimelineLog, payload)
 			return
 		}
 		if errReadMessage != nil && errors.Is(errReadMessage, context.Canceled) {

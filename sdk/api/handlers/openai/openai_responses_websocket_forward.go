@@ -57,6 +57,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 	draining := responsesWebsocketDraining(c.Request.Context())
 	shutdownRequested := false
 	responseStarted := false
+	activeResponseID := ""
 	completedOutput := []byte("[]")
 	completedResponseID := ""
 	outputItemsByIndex := make(map[int64][]byte)
@@ -92,6 +93,18 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 		}()
 	}
 	localFrames := opts.localInterrupt.framesChan()
+	finishDrain := func() ([]byte, string, []string, *interfaces.ErrorMessage, error) {
+		if opts.duplexStream != nil && opts.duplexStream() {
+			// A terminal event only proves one response finished. The duplex
+			// executor can have accepted another create or steer before its
+			// response.created reaches this forwarder. Without an idle proof,
+			// cancellation must conservatively retain an incomplete capture.
+			cancel(ErrResponsesWebsocketShutdown)
+			return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, ErrResponsesWebsocketShutdown
+		}
+		cancel(nil)
+		return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, nil
+	}
 
 	// handleErr ends the turn on a terminal stream error (non-nil errMsg).
 	handleErr := func(errMsg *interfaces.ErrorMessage) ([]byte, string, []string, *interfaces.ErrorMessage, error) {
@@ -129,8 +142,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 			draining = nil
 			shutdownRequested = true
 			if turnEnded {
-				cancel(nil)
-				return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, nil
+				return finishDrain()
 			}
 		case interruptPayload := <-localFrames:
 			if turnEnded {
@@ -232,6 +244,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 				}
 				if eventType == "response.created" {
 					responseStarted = true
+					activeResponseID = strings.Clone(ojson.GetBytesNoCopy(payloads[i], "response.id").String())
 					completed = false
 					turnEnded = false
 					if opts.localInterrupt != nil {
@@ -255,9 +268,13 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 				// In Codex duplex mode the executor owns connection termination:
 				// payload errors after response.created are recoverable events;
 				// StreamChunk.Err still arrives through errs and closes the socket.
-				preserveErrorEvent := responseStarted && opts.duplexStream != nil && opts.duplexStream()
+				duplex := opts.duplexStream != nil && opts.duplexStream()
+				preserveErrorEvent := responseStarted && duplex
 				if eventType == wsEventTypeError && preserveErrorEvent {
-					turnEnded = true
+					// A queued create can fail while another response is still running.
+					if responsesWebsocketFailureMatchesResponse(payloads[i], activeResponseID) {
+						turnEnded = true
+					}
 					if errMsg := responsesWebsocketErrorMessageFromPayload(payloads[i]); errMsg != nil && h != nil {
 						h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), errMsg)
 					}
@@ -278,7 +295,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					turnEnded = true
 					completedOutput = responseCompletedOutputFromPayload(payloads[i], outputItemsByIndex, outputItemsFallback)
 					completedResponseID = responseCompletedIDFromPayload(payloads[i])
-				} else if eventType == "response.failed" {
+				} else if eventType == "response.failed" && (!duplex || responsesWebsocketFailureMatchesResponse(payloads[i], activeResponseID)) {
 					// A failed response ends the turn without a completion
 					// identity; only its local-interrupt window closes.
 					turnEnded = true
@@ -332,12 +349,19 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, errWrite
 				}
 				if turnEnded && (shutdownRequested || responsesWebsocketIsDraining(c.Request.Context())) {
-					cancel(nil)
-					return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, nil
+					return finishDrain()
 				}
 			}
 		}
 	}
+}
+
+func responsesWebsocketFailureMatchesResponse(payload []byte, activeResponseID string) bool {
+	failedResponseID := ojson.GetBytesNoCopy(payload, "response.id").String()
+	if failedResponseID == "" {
+		failedResponseID = ojson.GetBytesNoCopy(payload, "response_id").String()
+	}
+	return failedResponseID != "" && failedResponseID == activeResponseID
 }
 
 func completeResponsesWebsocketLocalInterrupt(
