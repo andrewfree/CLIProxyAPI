@@ -352,6 +352,8 @@ func processStreamingChunks(done chan struct{}, chunkChan <-chan []byte, streamW
 }
 
 func (w *ResponseWriterWrapper) drainStreamingChunks() {
+	// Keep queue draining from adding a sink wait for every retained chunk. Built-in sinks
+	// count rejected tail chunks and publish their drop marker instead.
 	if w.streamDrain != nil {
 		close(w.streamDrain)
 		w.streamDrain = nil
@@ -427,11 +429,7 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) (finalizeErr error) {
 	if w.isStreaming && w.streamWriter != nil {
 		w.drainStreamingChunks()
 
-		if chunks, byteCount := w.streamLogDrops.Counts(); chunks > 0 {
-			if writer, ok := w.streamWriter.(logging.StreamingLogDropReporter); ok {
-				writer.RecordDroppedChunks(chunks, byteCount)
-			}
-		}
+		w.reportStreamLogDrops(w.streamWriter)
 		w.streamWriter.SetFirstChunkTimestamp(w.firstChunkTimestamp)
 
 		// Write API Request and Response to the streaming log before closing
@@ -902,7 +900,28 @@ func (w *ResponseWriterWrapper) discardStreamingLogWriter() error {
 	if discarder, ok := streamWriter.(interface{ Discard() error }); ok {
 		return discarder.Discard()
 	}
+	w.reportStreamLogDrops(streamWriter)
 	return streamWriter.Close()
+}
+
+func (w *ResponseWriterWrapper) reportStreamLogDrops(streamWriter logging.StreamingLogWriter) {
+	chunks, byteCount := w.streamLogDrops.Counts()
+	if chunks == 0 {
+		return
+	}
+	if writer, ok := streamWriter.(logging.StreamingLogDropReporter); ok {
+		writer.RecordDroppedChunks(chunks, byteCount)
+		return
+	}
+	requestID := ""
+	if w.requestInfo != nil {
+		requestID = w.requestInfo.RequestID
+	}
+	log.WithFields(log.Fields{
+		"request_id":     requestID,
+		"dropped_chunks": chunks,
+		"dropped_bytes":  byteCount,
+	}).Warn("streaming request log omitted response chunks; custom writer lacks StreamingLogDropReporter")
 }
 
 func cleanupFileBodySources(sources ...*logging.FileBodySource) {

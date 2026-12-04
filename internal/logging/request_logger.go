@@ -142,7 +142,8 @@ type StreamingLogWriter interface {
 // Implementations must record the counts outside the chunk queue so a full queue cannot lose them.
 // The built-in file and Home writers append one marker with the combined middleware and sink counts
 // when publishing the completed response log. Custom writers without this interface receive only
-// response data through WriteChunkAsync and do not receive a drop marker from middleware.
+// response data through WriteChunkAsync; middleware emits a request-scoped warning with drop
+// counts instead of injecting a marker into their response data.
 type StreamingLogDropReporter interface {
 	RecordDroppedChunks(chunks, byteCount uint64)
 }
