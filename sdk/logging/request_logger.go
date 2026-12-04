@@ -15,6 +15,8 @@ type StreamingLogWriter = internallogging.StreamingLogWriter
 // Implement it to include a drop marker in custom logs, storing the counts outside the chunk queue.
 // Built-in file and Home writers include the marker when publishing the completed log.
 // Custom writers without this interface receive only response chunks through WriteChunkAsync.
+// Middleware warns with the request ID and middleware drop counts when such a writer loses chunks.
+// Implement the reporter to make omissions visible in the published custom log itself.
 type StreamingLogDropReporter = internallogging.StreamingLogDropReporter
 
 // FileRequestLogger implements RequestLogger using file-based storage.

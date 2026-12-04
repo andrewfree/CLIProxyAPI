@@ -4,6 +4,8 @@ from copy import deepcopy
 from datetime import date, datetime, time, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ast
+import errno
+import io
 import json
 import os
 from pathlib import Path
@@ -641,16 +643,190 @@ class MonitorTests(unittest.TestCase):
             finally:
                 system_time.tzset()
 
-    def test_previous_day_failovers_refuses_partial_counts_from_oversize_logs(self):
+    def test_previous_day_failovers_reads_explicit_start_logs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            configured = runtime / "custom"
+            configured.mkdir()
+            row = {"ts": "2026-11-17T12:00:00Z", "event": "fallback_start", "child_pid": 123}
+            claude = configured / "claude.jsonl"
+            codex = configured / "codex.jsonl"
+            monitor.append_history(claude, [row])
+            monitor.append_history(codex, [row, row])
+            with patch.dict(os.environ, {"CLIPROXY_FAILOVER_STARTS_LOG": str(claude),
+                                         "CLIPROXY_CODEX_FAILOVER_STARTS_LOG": str(codex)}):
+                self.assertEqual(monitor.previous_day_failovers(runtime, date(2026, 11, 18)),
+                                 {"Claude": 1, "Codex": 2})
+
+    def test_previous_day_failovers_rejects_a_fifo_without_waiting_for_a_writer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            fifo = runtime / "custom-starts.jsonl"
+            os.mkfifo(fifo)
+            code = """from datetime import date
+import json
+from pathlib import Path
+import sys
+from ops.fleet_monitor import previous_day_failovers
+print(json.dumps(previous_day_failovers(Path(sys.argv[1]), date(2026, 11, 18))))
+"""
+            environment = dict(os.environ, CLIPROXY_FAILOVER_STARTS_LOG=str(fifo),
+                               CLIPROXY_CODEX_FAILOVER_STARTS_LOG=str(runtime / "absent.jsonl"))
+            result = subprocess.run([sys.executable, "-B", "-c", code, str(runtime)],
+                                    cwd=Path(__file__).resolve().parents[1], env=environment,
+                                    capture_output=True, text=True, timeout=3, check=True)
+            self.assertEqual(json.loads(result.stdout), {"Claude": None, "Codex": 0})
+            self.assertTrue(stat.S_ISFIFO(fifo.stat().st_mode))
+
+    def test_previous_day_failovers_counts_large_legacy_logs_without_changing_them(self):
         with tempfile.TemporaryDirectory() as directory:
             runtime = Path(directory)
             log = runtime / "failover-starts.jsonl"
-            with log.open("wb") as stream:
-                stream.seek(monitor.START_LOG_LIMIT)
+            monitor.append_history(log, [
+                {"ts": "2026-11-17T13:00:00Z", "event": "fallback_start", "child_pid": 456},
+            ])
+            with log.open("r+b") as stream:
+                stream.seek(8 * 1024 * 1024)
                 stream.write(b"\n")
             monitor.append_history(log, [
                 {"ts": "2026-11-17T12:00:00Z", "event": "fallback_start", "child_pid": 123},
             ])
+            before = log.read_bytes()
+            self.assertEqual(monitor.previous_day_failovers(runtime, date(2026, 11, 18)),
+                             {"Claude": 2, "Codex": 0})
+            self.assertEqual(log.read_bytes(), before)
+
+    def test_legacy_index_preserves_partial_and_oversized_rows_across_appends(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            log = runtime / "failover-starts.jsonl"
+            row = {"ts": "2026-11-17T12:00:00Z", "event": "fallback_start", "child_pid": 123}
+            encoded = json.dumps(row).encode() + b"\n"
+            log.write_bytes(encoded + encoded[:20])
+            index = {}
+            self.assertEqual(monitor.previous_day_failovers(runtime, date(2026, 11, 18), legacy_index=index),
+                             {"Claude": 1, "Codex": 0})
+            # Round trip the state as separate scheduled monitor processes do.
+            index = json.loads(json.dumps(index))
+            with log.open("ab") as stream:
+                stream.write(encoded[20:] + b"x" * (monitor.START_ROW_LIMIT * 2))
+            self.assertEqual(monitor.previous_day_failovers(runtime, date(2026, 11, 18), legacy_index=index),
+                             {"Claude": 2, "Codex": 0})
+            with log.open("ab") as stream:
+                stream.write(encoded + encoded)
+            before = log.read_bytes()
+            self.assertEqual(monitor.previous_day_failovers(runtime, date(2026, 11, 18), legacy_index=index),
+                             {"Claude": 3, "Codex": 0})
+            self.assertEqual(monitor.previous_day_failovers(runtime, date(2026, 11, 18), legacy_index=index),
+                             {"Claude": 3, "Codex": 0})
+            self.assertEqual(log.read_bytes(), before)
+
+    def test_legacy_index_rebuilds_on_replacement_truncation_and_same_size_edits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            log = runtime / "failover-starts.jsonl"
+            row = {"ts": "2026-11-17T12:00:00Z", "event": "fallback_start", "child_pid": 123}
+            encoded = json.dumps(row).encode() + b"\n"
+            log.write_bytes(encoded * 3)
+            index = {}
+            for count, action in ((3, None), (2, "truncate"), (1, "same-size"), (4, "replace")):
+                if action == "truncate":
+                    log.write_bytes(encoded * 2)
+                elif action == "same-size":
+                    before = log.stat()
+                    log.write_bytes(encoded + encoded.replace(b'"child_pid": 123', b'"child_pid": -12'))
+                    os.utime(log, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000))
+                elif action == "replace":
+                    replacement = runtime / "replacement.jsonl"
+                    replacement.write_bytes(encoded * 4)
+                    replacement.replace(log)
+                self.assertEqual(monitor.previous_day_failovers(runtime, date(2026, 11, 18), legacy_index=index),
+                                 {"Claude": count, "Codex": 0}, action)
+
+    def test_legacy_index_rebuilds_for_a_different_local_timezone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            monitor.append_history(runtime / "failover-starts.jsonl", [
+                {"ts": "2026-11-17T01:00:00Z", "event": "fallback_start", "child_pid": 123},
+            ])
+            index = {}
+            try:
+                for zone, count in (("UTC", 1), ("America/Los_Angeles", 0)):
+                    with patch.dict(os.environ, {"TZ": zone}):
+                        system_time.tzset()
+                        self.assertEqual(monitor.previous_day_failovers(
+                            runtime, date(2026, 11, 18), legacy_index=index), {"Claude": count, "Codex": 0})
+            finally:
+                system_time.tzset()
+
+    def test_legacy_index_rebuilds_a_malformed_cursor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            monitor.append_history(runtime / "failover-starts.jsonl", [
+                {"ts": "2026-11-17T12:00:00Z", "event": "fallback_start", "child_pid": 123},
+            ])
+            index = {}
+            expected = {"Claude": 1, "Codex": 0}
+            day = date(2026, 11, 18)
+            self.assertEqual(monitor.previous_day_failovers(runtime, day, legacy_index=index), expected)
+            index["Claude"]["offset"] = "invalid"
+            self.assertEqual(monitor.previous_day_failovers(runtime, day, legacy_index=index), expected)
+
+    def test_legacy_index_skips_a_timestamp_outside_the_local_calendar_range(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            monitor.append_history(runtime / "failover-starts.jsonl", [
+                {"ts": "9999-12-31T23:59:59Z", "event": "fallback_start", "child_pid": 123},
+            ])
+            try:
+                with patch.dict(os.environ, {"TZ": "Pacific/Kiritimati"}):
+                    system_time.tzset()
+                    self.assertEqual(monitor.previous_day_failovers(
+                        runtime, date(2026, 11, 18), legacy_index={}), {"Claude": 0, "Codex": 0})
+            finally:
+                system_time.tzset()
+
+    def test_previous_day_failovers_combines_utc_shards_and_legacy_across_dst(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            row = {"event": "fallback_start", "child_pid": 123}
+            monitor.append_history(runtime / "failover-starts.jsonl", [
+                dict(row, ts="2026-11-01T07:00:00Z"),
+            ])
+            monitor.append_history(runtime / "failover-starts-2026-11-01.jsonl", [
+                dict(row, ts="2026-11-01T06:59:59Z"),
+                dict(row, ts="2026-11-01T22:00:00Z"),
+                dict(row, ts="2026-11-01T08:00:00Z"),  # Out of timestamp order.
+            ])
+            monitor.append_history(runtime / "failover-starts-2026-11-02.jsonl", [
+                dict(row, ts="2026-11-02T07:59:59Z"),
+                dict(row, ts="2026-11-02T08:00:00Z"),
+            ])
+            try:
+                with patch.dict(os.environ, {"TZ": "America/Los_Angeles"}):
+                    system_time.tzset()
+                    self.assertEqual(monitor.previous_day_failovers(runtime, date(2026, 11, 2)),
+                                     {"Claude": 4, "Codex": 0})
+            finally:
+                system_time.tzset()
+
+    def test_previous_day_failovers_skips_an_entire_oversized_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            row = {"ts": "2026-11-17T12:00:00Z", "event": "fallback_start", "child_pid": 123}
+            encoded = json.dumps(row).encode() + b"\n"
+            (runtime / "failover-starts-2026-11-17.jsonl").write_bytes(
+                b"x" * (monitor.START_ROW_LIMIT + 1) + encoded + encoded)
+            self.assertEqual(monitor.previous_day_failovers(runtime, date(2026, 11, 18)),
+                             {"Claude": 1, "Codex": 0})
+
+    def test_previous_day_failovers_refuses_counts_if_a_day_shard_is_unreadable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            monitor.append_history(runtime / "failover-starts.jsonl", [
+                {"ts": "2026-11-17T12:00:00Z", "event": "fallback_start", "child_pid": 123},
+            ])
+            (runtime / "failover-starts-2026-11-17.jsonl").mkdir()
             self.assertEqual(monitor.previous_day_failovers(runtime, date(2026, 11, 18)),
                              {"Claude": None, "Codex": 0})
 
@@ -851,6 +1027,76 @@ class MonitorTests(unittest.TestCase):
             state = monitor.read_json(root / "monitor-state.json", {})
             self.assertEqual(state["signin_alerts"], {"will:test-account": "refresh_token_expired"})
 
+    def test_storage_capacity_alert_retries_once_and_rearms_after_recovery(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(monitor, "DAILY_AT", time(23, 59, 59)),
+              patch.object(monitor, "run_host", return_value=host_report()),
+              patch.object(monitor, "run_parity", return_value={"status": "equal"}),
+              patch.object(monitor, "notify_message", side_effect=[
+                  monitor.TEXT_NOT_SENT, monitor.TEXT_SENT, monitor.TEXT_SENT, monitor.TEXT_SENT]) as notify,
+              patch("sys.stderr")):
+            root = Path(directory)
+            archive_runtime = root / "ops/runtime"
+            archive_runtime.mkdir(parents=True)
+            for tick, free in enumerate([20, 20, 20, 20, 65, 65, 0, 0]):
+                now = NOW + timedelta(minutes=5 * tick)
+                monitor.write_json(archive_runtime / "archive-storage-capacity.json",
+                                   {"checked_at": now.isoformat(), "container_free_bytes": free * 10**9})
+                with patch.object(monitor, "now_utc", return_value=now):
+                    monitor.tick(root, deepcopy(HOSTS), root, [], no_notify=False)
+            messages = [call.args[0] for call in notify.call_args_list]
+            self.assertEqual(len(messages), 4)
+            self.assertEqual(messages[0], messages[1])
+            self.assertIn("20.0 GB free", messages[0])
+            self.assertIn("Storage log archive headroom recovered", messages[2])
+            self.assertIn("Storage log archive is full", messages[3])
+
+    def test_unavailable_storage_capacity_preserves_alerts_and_health_publication(self):
+        observed = {"m5": host_report(),
+                    "will": dict(host_report(state="unreachable"), ssh_unreachable=True)}
+        deeply_nested = b"[" * 10000 + b"0" + b"]" * 10000
+        cases = (("unreadable", b"{}", "PermissionError"),
+                 ("malformed JSON", b"{", "JSONDecodeError"),
+                 ("invalid UTF-8", b"\xff", "UnicodeDecodeError"),
+                 ("excessive nesting", deeply_nested, "RecursionError"))
+        read_text = Path.read_text
+        for case, content, error_type in cases:
+            with (self.subTest(case=case), tempfile.TemporaryDirectory() as directory,
+                  patch.object(monitor, "now_utc", return_value=NOW),
+                  patch.object(monitor, "DAILY_AT", time(23, 59, 59)),
+                  patch.object(monitor, "collect_hosts", return_value=deepcopy(observed)),
+                  patch.object(monitor, "run_parity", return_value={"status": "equal"}),
+                  patch.object(monitor, "notify_message", return_value=monitor.TEXT_SENT) as notify,
+                  patch("sys.stderr", new_callable=io.StringIO) as stderr):
+                root = Path(directory)
+                capacity = fleet_mac.storage_capacity_path(root)
+                capacity.parent.mkdir(parents=True)
+                capacity.write_bytes(content)
+                storage_alert = {"active": True, "streak": 1}
+                state_path = root / "monitor-state.json"
+                monitor.write_json(state_path, {"salt": SALT, "health_alerts": {
+                    "storage-headroom": storage_alert,
+                    "will-unreachable": {"active": False, "streak": 1},
+                }})
+
+                def read_sample(file, *args, **kwargs):
+                    if case == "unreadable" and file == capacity:
+                        raise PermissionError(errno.EACCES, "fixture capacity read denied")
+                    return read_text(file, *args, **kwargs)
+
+                with patch.object(Path, "read_text", read_sample):
+                    monitor.tick(root, deepcopy(HOSTS), root, [], no_notify=False)
+
+                notify.assert_called_once_with(monitor.WILL_SSH_DOWN, [])
+                health = monitor.read_json(root / "health.json", {})
+                self.assertEqual(health["checked_at"], probe.iso(NOW))
+                self.assertEqual(health["hosts"]["will"]["reachability"], "unreachable")
+                self.assertEqual(health["last_notification"]["status"], "sent")
+                self.assertEqual(monitor.read_json(state_path, {})["health_alerts"]["storage-headroom"],
+                                 storage_alert)
+                self.assertIn(capacity.name, stderr.getvalue())
+                self.assertIn(error_type, stderr.getvalue())
+
     def test_missing_sample_does_not_rearm_threshold(self):
         state = {}
         record = sample(percent=92)
@@ -891,6 +1137,39 @@ class MonitorTests(unittest.TestCase):
             self.assertNotIn("pending_alerts", state)
             self.assertTrue(state["health_alerts"]["will-unreachable"]["active"])
             self.assertTrue(state["quota_alerts"]["test-account"]["weekly"]["above"])
+
+    def test_summary_retries_and_later_days_only_parse_the_legacy_appended_tail(self):
+        with (tempfile.TemporaryDirectory() as directory, patch.object(monitor, "DAILY_AT", time(0)),
+              patch.object(monitor, "run_host", side_effect=lambda *_: host_report()),
+              patch.object(monitor, "run_parity", return_value={"status": "equal"}),
+              patch.object(monitor, "notify_message", side_effect=[
+                  monitor.TEXT_NOT_SENT, monitor.TEXT_NOT_SENT, monitor.TEXT_SENT, monitor.TEXT_SENT]) as notify,
+              patch.object(probe, "timestamp", wraps=probe.timestamp) as parsed,
+              patch("sys.stderr")):
+            root = Path(directory)
+            legacy = root / "failover-starts.jsonl"
+            historical = "2020-01-01T12:00:00Z"
+            yesterday = probe.iso(NOW - timedelta(days=1))
+            row = {"event": "fallback_start", "child_pid": 123}
+            monitor.append_history(legacy, [dict(row, ts=historical)] * 50 + [dict(row, ts=yesterday)])
+            original = legacy.read_bytes()
+            for tick, offset in enumerate((timedelta(), timedelta(minutes=5),
+                                           timedelta(minutes=10), timedelta(days=1))):
+                if tick == 1:
+                    # An older deployed launcher may keep writing the undated file.
+                    monitor.append_history(legacy, [dict(row, ts=yesterday), dict(row, ts=probe.iso(NOW))])
+                with patch.object(monitor, "now_utc", return_value=NOW + offset):
+                    monitor.tick(root, deepcopy(HOSTS), root, [], no_notify=False)
+                state = monitor.read_json(root / "monitor-state.json", {})
+                if tick < 2:
+                    self.assertNotIn("summary_day", state)
+            messages = [call.args[0] for call in notify.call_args_list]
+            for message, count in zip(messages, (1, 2, 2, 1)):
+                self.assertIn(f"yesterday: Claude {count}, Codex 0.", message)
+            self.assertEqual(sum(call.args == (historical,) for call in parsed.call_args_list), 50)
+            self.assertEqual(sum(call.args == (yesterday,) for call in parsed.call_args_list), 2)
+            self.assertTrue(legacy.read_bytes().startswith(original))
+            self.assertEqual(state["last_notification"]["status"], "sent")
 
     def test_summary_labels_recent_claude_reading_during_a_deferred_tick(self):
         state = {}

@@ -123,7 +123,11 @@ Before starting a watch, follow
 [Pause the monitor for maintenance](FLEET.md#pause-the-monitor-for-maintenance)
 on the M5. The monitor also polls Claude usage. The maintenance hold keeps
 the heartbeat running and lets it warn when the hold expires if the monitor
-stays stopped. When the watch ends, including after a failure or cancellation,
+stays stopped. The hold lasts at most 240 minutes. Set a reminder to check it
+before expiry. If the approved watch will run longer, renew the hold on the M5
+before it expires, using `fleet_heartbeat.py maintenance --minutes 240` with the
+installed helper from the maintenance procedure. Confirm the command succeeded
+and note the new expiry. When the watch ends, including after a failure or cancellation,
 follow [Install or resume on the Mac](FLEET.md#install-or-resume-on-the-mac).
 Confirm the monitor publishes a new snapshot before clearing the hold.
 

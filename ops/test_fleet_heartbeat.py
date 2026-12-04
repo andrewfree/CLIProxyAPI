@@ -45,9 +45,130 @@ class FleetHeartbeatTests(unittest.TestCase):
     def mint_exchange(self, sample, now):
         return heartbeat.mint_status(self.mint, now, sample, sync=True)["status"]
 
-    def write_snapshot(self, epoch):
+    def write_snapshot(self, epoch, *, notification=None):
         checked_at = datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        (self.mac / "health.json").write_text(json.dumps({"checked_at": checked_at}), encoding="utf-8")
+        if notification is not None:
+            notification = dict(notification, at=checked_at)
+        snapshot = {"checked_at": checked_at, "last_notification": notification}
+        (self.mac / "health.json").write_text(json.dumps(snapshot), encoding="utf-8")
+
+    def test_historical_monitor_notification_does_not_fail_a_healthy_relay(self):
+        for status in ("not-sent", "unconfirmed", "attempting", None):
+            with self.subTest(status=status):
+                self.write_snapshot(NOW)
+                health = heartbeat.read_state(self.mac / "health.json", {})
+                health["last_notification"] = {"at": "2026-01-01T00:00:00Z", "status": status}
+                heartbeat.write_state(self.mac / "health.json", health)
+                heartbeat.write_state(self.mac / "heartbeat-watch.json",
+                                      {"notification_failed_at": OLD})
+                self.assertEqual(heartbeat.relay(self.mac), 0)
+                self.assertEqual(heartbeat.mint_status(self.mint, NOW)["checked_at"], NOW)
+                self.assertEqual(heartbeat.read_state(self.mac / "heartbeat-watch.json", {})[
+                    "notification_failed_at"], OLD)
+        self.send.assert_not_called()
+
+    def test_fresh_snapshots_cannot_hide_sustained_notification_failure(self):
+        for step in range(6):
+            self.now = NOW + step * heartbeat.POLL_INTERVAL
+            self.write_snapshot(self.now, notification={"at": self.now, "status": "not-sent"})
+            heartbeat.relay(self.mac)
+        self.desktop.assert_called_once()
+        self.assertIn("notification delivery", self.desktop.call_args.args[0][-1])
+        self.send.assert_not_called()
+        self.assertEqual(heartbeat.relay(self.mac), 0)
+        self.desktop.assert_called_once()
+
+        self.write_snapshot(self.now, notification={"at": self.now, "status": "sent"})
+        self.assertEqual(heartbeat.relay(self.mac), 0)
+        for step in range(6):
+            self.now += heartbeat.POLL_INTERVAL
+            self.write_snapshot(self.now, notification={"at": self.now, "status": "unconfirmed"})
+            heartbeat.relay(self.mac)
+        self.assertEqual(self.desktop.call_count, 2)
+
+    def test_new_mint_without_a_snapshot_cannot_reset_the_missing_snapshot_grace(self):
+        heartbeat.write_state(self.mac / "heartbeat-watch.json", {"first_seen": OLD})
+        self.assertEqual(heartbeat.relay(self.mac), 0)
+        self.send.assert_called_once()
+        self.assertIn("No monitor snapshot", self.send.call_args.args[0])
+        self.assertEqual(heartbeat.mint_status(self.mint, self.now)["status"], "waiting")
+
+    def test_mint_waiting_reply_is_valid_and_fresh_needs_a_timestamp(self):
+        with patch.object(heartbeat, "ask_mint", new=REAL_ASK_MINT):
+            self.desktop.return_value = subprocess.CompletedProcess(
+                [], 0, json.dumps({"status": "waiting", "checked_at": None, "synced_at": NOW}))
+            self.assertEqual(heartbeat.ask_mint(None, NOW), "waiting")
+            self.desktop.return_value = subprocess.CompletedProcess(
+                [], 0, json.dumps({"status": "fresh", "checked_at": None, "synced_at": NOW}))
+            with self.assertRaisesRegex(ValueError, "invalid heartbeat status"):
+                heartbeat.ask_mint(None, NOW)
+
+    def test_maintenance_waits_for_an_active_relay_to_release_the_lock(self):
+        self.write_snapshot(NOW)
+        with (patch.object(heartbeat.fcntl, "flock", side_effect=[BlockingIOError, None]) as lock,
+              patch.object(heartbeat.time, "sleep") as sleep,
+              patch.object(sys, "stdout", new=StringIO())):
+            self.assertEqual(heartbeat.relay(self.mac, maintenance_minutes=30), 0)
+        self.assertEqual(lock.call_count, 2)
+        sleep.assert_called_once()
+        self.assertEqual(heartbeat.read_state(self.mac / heartbeat.MAINTENANCE_STATE, {})["until"],
+                         NOW + 30 * 60)
+
+        with (patch.object(heartbeat.fcntl, "flock", side_effect=[BlockingIOError, None]),
+              patch.object(heartbeat.time, "sleep")):
+            self.assertEqual(heartbeat.relay(self.mac, maintenance_minutes=0), 0)
+        self.assertEqual(heartbeat.read_state(self.mac / heartbeat.MAINTENANCE_STATE, {}), {})
+
+    def test_maintenance_lock_wait_expires_without_changing_the_hold(self):
+        marker = self.mac / heartbeat.MAINTENANCE_STATE
+        hold = {"started_at": NOW, "until": NOW + 30 * 60}
+        heartbeat.write_state(marker, hold)
+        self.write_snapshot(NOW)
+        with (patch.object(heartbeat.fcntl, "flock", side_effect=BlockingIOError),
+              patch.object(heartbeat.time, "monotonic", side_effect=[0, heartbeat.MAINTENANCE_LOCK_WAIT]),
+              patch.object(heartbeat.time, "sleep") as sleep):
+            self.assertEqual(heartbeat.relay(self.mac, maintenance_minutes=0), 1)
+        sleep.assert_not_called()
+        self.assertEqual(heartbeat.read_state(marker, {}), hold)
+        self.assertIn("Retry the maintenance command", sys.stderr.getvalue())
+
+    def test_failed_mint_baseline_disables_the_unqualified_installed_relay(self):
+        runbook = (Path(heartbeat.__file__).parent / "FLEET.md").read_text(encoding="utf-8")
+        install = runbook.split("### Install the independent heartbeat watcher", 1)[1]
+        install = install.split("```bash\nbash <<'BASH'\n", 1)[1].split("\nBASH\n```", 1)[0]
+        cleanup = install[install.index("cleanup() {"):install.index('git show "${commit}:ops/$label.plist"')]
+        cutover = install.split('ssh -n "${ssh_opts[@]}" "$mint" "$mint_watch" >/dev/null\n\n', 1)[1]
+        cutover = cutover[:cutover.index("# Mint records seconds.")]
+        trace = self.mac / "install-trace"
+        stage = self.mac / "stage"
+        stage.mkdir()
+        harness = '''
+set -euo pipefail
+trace=$1
+stage=$2
+job=gui/test/heartbeat
+bundle=unused
+label=heartbeat
+agent=unused
+mint=unused
+mint_watch=unused
+commit=unused
+ssh_opts=()
+qualification_pending=0
+launchctl() { printf '%s\n' "$1" >> "$trace"; }
+python3() { :; }
+plutil() { :; }
+install() { printf 'install\n' >> "$trace"; }
+ssh() { return 1; }
+'''
+        # Run only the real cutover and EXIT cleanup, with every external action stubbed.
+        run = subprocess.Popen(["/bin/bash", "-s", "--", str(trace), str(stage)],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        _, errors = run.communicate(harness + cleanup + cutover, timeout=5)
+        self.assertNotEqual(run.returncode, 0, errors)
+        actions = trace.read_text(encoding="utf-8").splitlines()
+        self.assertIn("install", actions)
+        self.assertIn("disable", actions, "failed qualification left the installed relay enabled")
 
     def test_mint_records_sync_time_and_ages_last_observation(self):
         self.assertEqual(heartbeat.mint_status(self.mint, NOW)["status"], "waiting")

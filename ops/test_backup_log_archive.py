@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -67,7 +68,7 @@ class BackupTest(unittest.TestCase):
         base = self.backup_root / "2026-11-22.part01"
         self.assertEqual({r for _, r in backup.read_members(base)}, {first, second})
         self.assertEqual(backup.verify_all(self.config, self.identity), {"parts_verified": 1})
-        self.assertTrue(Path(str(base) + ".verified").exists())
+        self.assertTrue(Path(str(base) + backup.RESTORE_RECEIPT_SUFFIX).exists())
         self.assertNotIn(b"alpha", Path(str(base) + ".tar.zst.age").read_bytes())
 
     def test_a_file_arriving_later_goes_into_a_new_part(self):
@@ -104,6 +105,208 @@ class BackupTest(unittest.TestCase):
         cipher.write_bytes(bytes(data))
         with self.assertRaisesRegex(backup.BackupError, "does not match its .sha256"):
             backup.verify_all(self.config, self.identity)
+
+    def test_check_and_verify_report_missing_companions_of_published_parts(self):
+        day = "2026-11-22"
+        self.add(day, "kept.log", b"good part")
+        backup.back_up(self.config, TODAY)
+        self.add(day, "lost-cipher.log", b"second part")
+        backup.back_up(self.config, TODAY)
+        self.add(day, "lost-members.log", b"third part")
+        backup.back_up(self.config, TODAY)
+        (self.backup_root / f"{day}.part02.tar.zst.age").unlink()
+        (self.backup_root / f"{day}.part03.members").unlink()
+
+        for label, run in (("check", backup.check_all),
+                           ("verify", functools.partial(backup.verify_all, identity=self.identity))):
+            for days in (None, [day]):
+                with self.subTest(mode=label, days=days):
+                    with self.assertRaisesRegex(backup.BackupError, r"(?s)part02.*part03"):
+                        run(self.config, days=days)
+        self.assertTrue((self.backup_root / f"{day}.part01.verified.json").is_file())
+
+    def test_missing_marker_of_a_previously_verified_part_is_visible(self):
+        day = "2026-11-22"
+        self.add(day, "original.log", b"original")
+        backup.back_up(self.config, TODAY)
+        backup.verify_all(self.config, self.identity)
+        self.add(day, "different.log", b"different")
+        backup.back_up(self.config, TODAY)
+        (self.backup_root / f"{day}.part01.sha256").unlink()
+        for run in (backup.check_all, functools.partial(backup.verify_all, identity=self.identity)):
+            with self.assertRaisesRegex(backup.BackupError, r"part01\.sha256"):
+                run(self.config, days=[day])
+
+    def test_health_remembers_a_whole_missing_part_and_accepts_verified_replacement(self):
+        day = "2026-11-22"
+        self.add(day, "kept.log", b"part one")
+        backup.back_up(self.config, TODAY)
+        self.add(day, "missing.log", b"part two")
+        backup.back_up(self.config, TODAY)
+        backup.verify_all(self.config, self.identity)
+        partial = self.config.backup_mount / "partial-restore"
+        partial.mkdir()
+        for artifact in self.backup_root.glob(f"{day}.part01.*"):
+            shutil.copy2(artifact, partial / artifact.name)
+        config = replace(self.config, backup_root=partial)
+        self.assertFalse(list(partial.glob(f"{day}.part02.*")))
+        for name, run in (("check", backup.check_all),
+                          ("verify", functools.partial(backup.verify_all, identity=self.identity))):
+            for days in (None, [day]):
+                with self.subTest(mode=name, days=days):
+                    with self.assertRaisesRegex(backup.BackupError, r"part02.*missing"):
+                        run(config, days=days)
+        self.assertEqual(backup.back_up(config, TODAY), {"parts_written": 1, "files_written": 1})
+        self.assertTrue((partial / f"{day}.part03.sha256").is_file())
+        with self.assertRaisesRegex(backup.BackupError, r"part02.*missing"):
+            backup.check_all(config)
+        self.assertEqual(backup.verify_all(config, self.identity), {"parts_verified": 2, "parts_recovered": 1})
+        self.assertEqual(backup.check_all(config), {"parts_checked": 2, "parts_recovered": 1})
+
+    def test_health_ignores_storage_records_that_were_never_backed_up(self):
+        day = "2026-11-22"
+        self.add(day, "kept.log", b"backed up")
+        backup.back_up(self.config, TODAY)
+        backup.verify_all(self.config, self.identity)
+        self.add(day, "late.log", b"never backed up")
+        self.assertEqual(backup.check_all(self.config, [day]), {"parts_checked": 1})
+        self.assertEqual(backup.verify_all(self.config, self.identity, [day]), {"parts_verified": 1})
+
+    def test_verifying_a_legacy_receipt_seeds_the_independent_inventory(self):
+        day = "2026-11-22"
+        self.add(day, "original.log", b"original")
+        backup.back_up(self.config, TODAY)
+        legacy_archive = Path(self.tmp.name) / "legacy-archive"
+        legacy_archive.mkdir()
+        backup.verify_all(replace(self.config, archive_root=legacy_archive), self.identity)
+        path = self.backup_root / f"{day}.part01.verified.json"
+        original_receipt = path.read_bytes()
+        inventory = self.archive / backup.RESTORE_INVENTORY_DIR
+        self.assertFalse(inventory.exists())
+        self.assertEqual(backup.check_all(self.config, [day]), {"parts_checked": 1})
+        self.assertEqual(backup.verify_all(self.config, self.identity, [day]), {"parts_verified": 1})
+        self.assertEqual(path.read_bytes(), original_receipt)
+        self.assertTrue((inventory / path.name).is_file())
+
+    def test_replacement_must_prove_coverage_of_previously_verified_lost_members(self):
+        day = "2026-11-22"
+        self.add(day, "original.log", b"original")
+        backup.back_up(self.config, TODAY)
+        backup.verify_all(self.config, self.identity)
+        original = self.backup_root / f"{day}.part01"
+        cipher = Path(f"{original}.tar.zst.age")
+        original_ciphertext = cipher.read_bytes()
+        Path(f"{original}.members").unlink()
+        self.assertEqual(backup.back_up(self.config, TODAY)["parts_written"], 1)
+        with self.assertRaises(backup.BackupError):
+            backup.check_all(self.config)
+        self.assertEqual(backup.verify_all(self.config, self.identity)["parts_recovered"], 1)
+        self.assertEqual(backup.check_all(self.config)["parts_recovered"], 1)
+        self.assertEqual(cipher.read_bytes(), original_ciphertext)
+        self.assertTrue(Path(f"{original}.sha256").is_file())
+
+    def test_backup_repacks_a_previously_verified_part_with_changed_ciphertext(self):
+        day = "2026-11-22"
+        self.add(day, "original.log", b"original")
+        backup.back_up(self.config, TODAY)
+        backup.verify_all(self.config, self.identity)
+        original = self.backup_root / f"{day}.part01"
+        cipher = Path(f"{original}.tar.zst.age")
+        cipher.write_bytes(b"damaged original part")
+        self.assertEqual(backup.back_up(self.config, TODAY)["parts_written"], 1)
+        self.assertEqual(cipher.read_bytes(), b"damaged original part")
+
+    def test_nightly_reuses_a_successful_hash_after_byte_identical_restore(self):
+        day = "2026-11-22"
+        self.add(day, "original.log", b"original")
+        backup.back_up(self.config, TODAY)
+        backup.verify_all(self.config, self.identity)
+        base = self.backup_root / f"{day}.part01"
+        receipt = Path(f"{base}.verified.json")
+        original_receipt = receipt.read_bytes()
+        cipher = Path(f"{base}.tar.zst.age")
+        restored = Path(f"{base}.restored")
+        shutil.copy2(cipher, restored)
+        restored.replace(cipher)
+        with mock.patch.object(backup, "check_part", wraps=backup.check_part) as check:
+            self.assertEqual(backup.back_up(self.config, TODAY)["parts_written"], 0)
+            check.assert_called_once_with(base)
+            self.assertEqual(backup.back_up(self.config, TODAY)["parts_written"], 0)
+            check.assert_called_once_with(base)
+        self.assertEqual(receipt.read_bytes(), original_receipt)
+
+        shutil.copy2(cipher, restored)
+        restored.replace(cipher)
+        backup.verify_all(self.config, self.identity)
+        with mock.patch.object(backup, "check_part", wraps=backup.check_part) as check:
+            self.assertEqual(backup.back_up(self.config, TODAY)["parts_written"], 0)
+            check.assert_not_called()
+        self.assertEqual(receipt.read_bytes(), original_receipt)
+        cipher.write_bytes(b"newly damaged ciphertext")
+        with self.assertRaisesRegex(backup.BackupError, "does not match its .sha256"):
+            backup.check_all(self.config)
+        self.assertEqual(backup.back_up(self.config, TODAY)["parts_written"], 1)
+
+    def test_health_requires_every_verified_member_of_a_damaged_part(self):
+        day = "2026-11-22"
+        first = self.add(day, "first.log", b"first")
+        second = self.add(day, "second.log", b"second")
+        backup.back_up(self.config, TODAY)
+        backup.verify_all(self.config, self.identity)
+        (self.backup_root / f"{day}.part01.sha256").unlink()
+        backup.write_part(self.config, day, [(hashlib.sha256(b"first").hexdigest(), first)])
+        with self.assertRaisesRegex(backup.BackupError, r"part01\.sha256"):
+            backup.verify_all(self.config, self.identity)
+        backup.write_part(self.config, day, [(hashlib.sha256(b"second").hexdigest(), second)])
+        self.assertEqual(backup.verify_all(self.config, self.identity),
+                         {"parts_verified": 2, "parts_recovered": 1})
+
+    def test_repack_part_keeps_the_original_and_uses_its_verified_members(self):
+        day = "2026-11-22"
+        relative = self.add(day, "original.log", b"original")
+        backup.back_up(self.config, TODAY)
+        backup.verify_all(self.config, self.identity)
+        base = self.backup_root / f"{day}.part01"
+        self.add(day, "unrelated.html", b"another record")
+        original = {path: path.read_bytes() for path in self.backup_root.glob(f"{base.name}.*")}
+        summary = backup.repack_part(self.config, base.name)
+        self.assertEqual(summary, {"parts_written": 1, "files_written": 1})
+        self.assertEqual(backup.read_members(self.backup_root / f"{day}.part02"),
+                         [(hashlib.sha256(b"original").hexdigest(), relative)])
+        self.assertEqual({path: path.read_bytes() for path in original}, original)
+
+    def test_repack_salvages_an_unreadable_or_malformed_receipt(self):
+        for day, fault in (("2026-11-20", "unreadable"), ("2026-11-21", "too deeply nested"),
+                           ("2026-11-22", "malformed")):
+            with self.subTest(fault=fault):
+                self.add(day, "original.log", b"original")
+                backup.back_up(self.config, TODAY)
+                backup.verify_all(self.config, self.identity, [day])
+                base = self.backup_root / f"{day}.part01"
+                receipt = Path(f"{base}.verified.json")
+                if fault == "malformed":
+                    receipt.write_bytes(b"{ broken json")
+                elif fault == "too deeply nested":
+                    receipt.write_bytes(b"[" * 10000 + b"0" + b"]" * 10000)
+                self.add(day, "late.log", b"never backed up before repack")
+                original = {path: path.read_bytes() for path in self.backup_root.glob(f"{base.name}.*")}
+                open_regular = backup.open_regular
+
+                def read_regular(path):
+                    if fault == "unreadable" and path == receipt:
+                        raise OSError(errno.EIO, "injected receipt read error")
+                    return open_regular(path)
+
+                with mock.patch.object(backup, "open_regular", side_effect=read_regular):
+                    self.assertEqual(backup.repack_part(self.config, base.name),
+                                     {"parts_written": 1, "files_written": 2})
+                    with self.assertRaises(backup.BackupError):
+                        backup.check_all(self.config, [day])
+                    self.assertEqual(backup.verify_all(self.config, self.identity, [day]),
+                                     {"parts_verified": 1, "parts_recovered": 1})
+                    self.assertEqual(backup.check_all(self.config, [day]),
+                                     {"parts_checked": 1, "parts_recovered": 1})
+                self.assertEqual({path: path.read_bytes() for path in original}, original)
 
     def test_verify_catches_a_members_list_that_disagrees(self):
         self.add("2026-11-22", "a.log", b"alpha")
@@ -353,13 +556,16 @@ class BackupTest(unittest.TestCase):
         backup.back_up(self.config, TODAY)
         (self.backup_root / "2026-11-20.part01.tar.zst.age").unlink()
         backup.back_up(self.config, TODAY)  # repacks the 20th as part02
-        self.assertEqual(backup.verify_all(self.config, self.identity), {"parts_verified": 2})
-        self.assertTrue((self.backup_root / "2026-11-22.part01.verified").exists())
+        with self.assertRaisesRegex(backup.BackupError, "2026-11-20.part01.tar.zst.age"):
+            backup.verify_all(self.config, self.identity)
+        self.assertTrue((self.backup_root / "2026-11-20.part02.verified.json").exists())
+        self.assertTrue((self.backup_root / "2026-11-22.part01.verified.json").exists())
 
     def test_the_documented_verify_command_needs_no_recipient(self):
         self.add("2026-11-22", "a.log", b"alpha")
         backup.back_up(self.config, TODAY)
-        argv = ["--backup-root", str(self.backup_root), "--backup-mount", str(self.config.backup_mount),
+        argv = ["--archive-root", str(self.archive), "--backup-root", str(self.backup_root),
+                "--backup-mount", str(self.config.backup_mount),
                 "--verify", "--identity", str(self.identity)]
         # main() uses the Homebrew paths the LaunchAgent runs with; hand it the tools found on this host.
         tools = functools.partial(backup.Config, age=AGE, zstd=ZSTD)

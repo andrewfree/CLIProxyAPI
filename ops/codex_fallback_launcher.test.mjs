@@ -75,14 +75,13 @@ function start(t, args, { fallback, action, fake = fakeCodex, sibling } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-launcher-"));
   const binary = path.join(dir, "fake codex.cjs");
   const log = path.join(dir, "runtime", "codex-failover.jsonl");
-  const startsLog = path.join(dir, "runtime", "codex-failover-starts.jsonl");
+  const telemetry = path.join(dir, "runtime", "fleet");
   if (fake !== null) fs.writeFileSync(binary, fake, { mode: 0o700 });
-  let executable = launcher;
-  if (sibling !== undefined) {
-    executable = path.join(dir, "codex_fallback_launcher.mjs");
-    fs.copyFileSync(launcher, executable);
-    if (sibling !== null) fs.writeFileSync(path.join(dir, "claude_account_launcher.mjs"), sibling);
-  }
+  const executable = path.join(dir, "codex_fallback_launcher.mjs");
+  fs.copyFileSync(launcher, executable);
+  const siblingFile = path.join(dir, "claude_account_launcher.mjs");
+  if (sibling === undefined) fs.copyFileSync(path.join(path.dirname(launcher), "claude_account_launcher.mjs"), siblingFile);
+  else if (sibling !== null) fs.writeFileSync(siblingFile, sibling);
   const env = {
     PATH: process.env.PATH,
     CODEX_REAL_BINARY: binary,
@@ -102,7 +101,12 @@ function start(t, args, { fallback, action, fake = fakeCodex, sibling } = {}) {
     await done;
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  return { child, ready, done, log, startsLog, stderr: () => stderr };
+  return { child, ready, done, log, telemetry, stderr: () => stderr,
+    get startsLog() {
+      const files = fs.existsSync(telemetry) ? fs.readdirSync(telemetry) : [];
+      return path.join(telemetry, files[0] ?? "codex-failover-starts.jsonl");
+    },
+  };
 }
 
 async function launch(t, args, fallback, options) {
@@ -173,9 +177,11 @@ test("connection refusal rewrites only the T3 base_url value", async (t) => {
   assert.deepEqual(fallback.requests, [healthRequest]);
   assertDecision(run.log, "fallback", "fallback_healthy");
   const { ts, ...start } = JSON.parse(fs.readFileSync(run.startsLog, "utf8"));
+  assert.equal(path.basename(run.startsLog), `codex-failover-starts-${ts.slice(0, 10)}.jsonl`);
   assert.ok(Number.isFinite(Date.parse(ts)));
   assert.deepEqual(start, { pid: run.child.pid, event: "fallback_start", child_pid: (await run.ready).pid });
   assert.equal(fs.statSync(run.startsLog).mode & 0o777, 0o600);
+  assert.equal(fs.existsSync(run.log.replace(/\.jsonl$/, "-starts.jsonl")), false);
 });
 
 test("a missing Codex binary leaves only the fallback decision", async (t) => {

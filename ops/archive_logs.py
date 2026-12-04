@@ -10,9 +10,12 @@ import json
 import logging
 import logging.handlers
 import os
+import plistlib
 import re
 import shutil
+import subprocess
 import sys
+import syslog
 import tempfile
 import time
 import uuid
@@ -23,12 +26,16 @@ from stat import S_ISREG
 from typing import BinaryIO, Callable, NamedTuple
 
 if __package__:
+    from . import fleet_mac
     from .backup_log_archive import (DEFAULT_BACKUP_MOUNT, DEFAULT_BACKUP_ROOT, BackupError,
-                                     committed_parts, fsync_path, read_members)
+                                     RESTORE_RECEIPT_SUFFIX, check_part, confirm_restore_receipt,
+                                     fsync_path, open_regular, published_parts, read_part_metadata, read_restore_receipt)
     from .instance_root import instance_root, MissingInstanceRoot
 else:
+    import fleet_mac
     from backup_log_archive import (DEFAULT_BACKUP_MOUNT, DEFAULT_BACKUP_ROOT, BackupError,
-                                    committed_parts, fsync_path, read_members)
+                                    RESTORE_RECEIPT_SUFFIX, check_part, confirm_restore_receipt,
+                                    fsync_path, open_regular, published_parts, read_part_metadata, read_restore_receipt)
     from instance_root import instance_root, MissingInstanceRoot
 
 
@@ -36,6 +43,7 @@ else:
 # (for example --check-only from ops/README.md) inspects the live destination.
 DEFAULT_ARCHIVE_ROOT = Path("/Volumes/Storage/backups/llm-logs/cliproxy/m5/live")
 DEFAULT_MOUNT_POINT = Path("/Volumes/Storage")
+SCHEDULE_INTERVAL_SECONDS = 300
 # A collision copy is stored as "<name>.sha256-<digest>" beside the first one.
 COLLISION_SUFFIX = re.compile(r"\.sha256-[0-9a-f]{64}$")
 CLOSED_REQUEST_LOG = re.compile(r".+-closed--[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}(?:_[0-9]+)?-[^/]+\.log(?:\.gz)?$")
@@ -58,6 +66,15 @@ class VerifiedCopy(NamedTuple):
     destination: CachedFileFingerprint
 
 
+class PruneCandidate(NamedTuple):
+    source: Path
+    source_fingerprint: FileFingerprint
+    destination: Path
+    copy: VerifiedCopy
+    digest: str
+    parts: list[Path]
+
+
 @dataclass(frozen=True)
 class ArchiveConfig:
     source_dir: Path
@@ -68,9 +85,10 @@ class ArchiveConfig:
     require_mounted_destination: bool = True
     index_path: Path | None = None
     # The encrypted backup (ops/backup_log_archive.py). A prune run removes a Mac
-    # copy only when that exact file is in one of its committed parts.
+    # copy only when that exact file is in a part proven by a restore.
     backup_root: Path | None = None
     backup_mount: Path | None = None
+    prune_cursor: Path | None = None
 
 
 @dataclass
@@ -417,12 +435,7 @@ class LogArchiver:
         # Device numbers can change on reattachment, so keep them in memory only.
         return VerifiedCopy(fingerprint[1:], relative, archived_fingerprint[1:]), destination, source_digest
 
-    def _committed_backup(self, days: set[str], result: ArchiveResult) -> dict[str, dict[str, Path]] | None:
-        """Map each archive path in a committed encrypted backup part of these days
-        to its SHA-256s, each with the part that holds it.
-
-        Returns None, keeping every Mac copy, when the backup cannot be read.
-        """
+    def _restorable_parts(self, days: set[str], result: ArchiveResult) -> dict[Path, dict[str, str]]:
         root, mount = self.config.backup_root, self.config.backup_mount
         if root is None or mount is None:
             reason = "no encrypted backup location is configured"
@@ -433,17 +446,72 @@ class LogArchiver:
                     raise OSError(f"{mount_path} is not mounted")
                 if not root.is_dir() or not root.resolve(strict=True).is_relative_to(mount_path):
                     raise OSError(f"{root} is missing or not on {mount_path}")
-                members: dict[str, dict[str, Path]] = {}
+                parts: dict[Path, dict[str, str]] = {}
                 for day in sorted(days):
-                    for base in committed_parts(root, day):
-                        for digest, relative in read_members(base):
-                            members.setdefault(relative, {}).setdefault(digest, base)
-                return members
+                    for base in published_parts(root, day):
+                        try:
+                            receipt = read_restore_receipt(base)
+                            if receipt is None:
+                                continue
+                            confirm_restore_receipt(base, receipt, read_part_metadata(base))
+                        except (OSError, ValueError, BackupError) as error:
+                            result.failures += 1
+                            self.logger.error("Cannot rely on encrypted part %s: %s", base.name, error)
+                            continue
+                        parts[base] = receipt.members
+                return parts
             except (OSError, ValueError, BackupError) as error:
                 reason = f"cannot read the encrypted backup: {error}"
         result.failures += 1
         self.logger.error("Kept every Mac copy this run: %s", reason)
-        return None
+        return {}
+
+    def _plan_prune(
+        self, candidates: list[Path], now: float, result: ArchiveResult
+    ) -> tuple[set[str], dict[str, dict[str, list[Path]]]]:
+        relatives: dict[str, str] = {}
+        for source in candidates:
+            try:
+                if can_prune_log(source.name) and source.lstat().st_nlink == 1:
+                    relative = self._destination_for(source).relative_to(self.config.archive_root)
+                    relatives[relative.as_posix()] = source.name
+            except OSError:
+                continue
+        if not relatives:
+            return set(), {}
+
+        days = {"-".join(relative.split("/")[1:4]) for relative in relatives}
+        groups = {
+            base: members for base, members in self._restorable_parts(days, result).items()
+            if any(COLLISION_SUFFIX.sub("", relative) in relatives for relative in members)
+        }
+        if not groups:
+            return set(), {}
+        try:
+            # Find out before hashing if either disk refuses F_FULLFSYNC.
+            fsync_path(self.config.archive_root, strict=True)
+            fsync_path(self.config.backup_root, strict=True)
+        except OSError as error:
+            result.failures += 1
+            self.logger.error("Kept every Mac copy this run: cannot flush to disk: %s", error)
+            return set(), {}
+
+        cursor = self.config.prune_cursor
+        if cursor is not None:
+            # Choose which indexed logs need a fresh read. The member path and
+            # digest still have to match the copies verified in this run.
+            base = self._scheduled_part(cursor, sorted(groups), now, result)
+            groups = {base: groups[base]}
+
+        backed_up: set[str] = set()
+        restorable: dict[str, dict[str, list[Path]]] = {}
+        for base, members in groups.items():
+            for relative, digest in members.items():
+                source_name = relatives.get(COLLISION_SUFFIX.sub("", relative))
+                if source_name is not None:
+                    backed_up.add(source_name)
+                    restorable.setdefault(relative, {}).setdefault(digest, []).append(base)
+        return backed_up, restorable
 
     def _flush_archive(self, destinations: list[Path]) -> None:
         # Storage is a USB disk: F_FULLFSYNC empties the drive's write cache,
@@ -461,38 +529,98 @@ class LogArchiver:
         fsync_path(root, strict=True)
         fsync_path(self._manifest_path, strict=True)
 
-    def _flush_backup(self, parts: set[Path]) -> None:
-        # Innie is an SD card. Force each part this run relies on to the card
-        # rather than trust how the backup job flushed it. A part that has gone
-        # since it was read fails to open, which keeps every Mac copy.
-        for base in sorted(parts):
-            for suffix in (".tar.zst.age", ".members", ".sha256"):
-                fsync_path(Path(f"{base}{suffix}"), strict=True)
+    def _verify_and_flush_backup(self, base: Path) -> tuple[dict[str, str], list[tuple[Path, FileFingerprint]]]:
+        # Read the actual ciphertext once per part this run relies on. A
+        # successful restore receipt alone cannot detect new media damage.
+        files = [Path(f"{base}{suffix}") for suffix in (".tar.zst.age", ".members", ".sha256", RESTORE_RECEIPT_SUFFIX)]
+        fingerprints = [(path, self._fingerprint(path)) for path in files]
+        for path in files:
+            fsync_path(path, strict=True)
+        receipt = read_restore_receipt(base)
+        if receipt is None:
+            raise OSError(f"{base.name} lost its restore receipt")
+        confirm_restore_receipt(base, receipt, check_part(base))
         fsync_path(self.config.backup_root, strict=True)
+        if any(self._fingerprint(path) != previous for path, previous in fingerprints):
+            raise OSError(f"{base.name} changed while checking its restore evidence")
+        return receipt.members, fingerprints
 
-    def _prune(self, archived: list[tuple[Path, FileFingerprint, Path, Path]], result: ArchiveResult) -> None:
+    def _can_retire(self, entry: PruneCandidate) -> bool:
+        if self._fingerprint(entry.destination)[1:] != entry.copy.destination:
+            raise OSError("Storage copy changed before local prune")
+        if self._fingerprint(entry.source) != entry.source_fingerprint:
+            raise OSError("source changed before local prune")
+        if entry.source.lstat().st_nlink != 1:
+            self.logger.warning("Kept local %s: request log still has another link", entry.source.name)
+            return False
+        return True
+
+    def _scheduled_part(self, cursor: Path, parts: list[Path], now: float, result: ArchiveResult) -> Path:
+        after = ""
         try:
-            self._flush_archive([destination for _, _, destination, _ in archived])
-            self._flush_backup({part for *_, part in archived})
+            with open_regular(cursor) as stream:
+                saved = json.load(stream)
+            if isinstance(saved, str):
+                after = saved
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, BackupError) as error:
+            self.logger.warning("Could not read the prune cursor: %s", error)
+        base = next((part for part in parts if part.name > after), parts[0])
+        try:
+            # Remember the attempt before a slow or damaged part can interrupt it.
+            fleet_mac.write_json(cursor, base.name)
         except OSError as error:
             result.failures += 1
-            self.logger.error("Kept %d local log(s): cannot flush the archive and its encrypted backup to disk: %s",
-                              len(archived), error)
-            return
-        for source, fingerprint, _, _ in archived:
-            try:
-                if self._fingerprint(source) != fingerprint:
-                    raise OSError("source changed before local prune")
-                if source.lstat().st_nlink != 1:
-                    self.logger.warning("Kept local %s: request log still has another link", source.name)
+            self.logger.error("Could not save the prune cursor. Choosing a part by timer interval: %s", error)
+            return parts[int(now // SCHEDULE_INTERVAL_SECONDS) % len(parts)]
+        return base
+
+    def _prune(self, archived: list[PruneCandidate], result: ArchiveResult) -> set[str]:
+        groups: dict[Path, list[PruneCandidate]] = {}
+        for entry in archived:
+            for base in entry.parts:
+                groups.setdefault(base, []).append(entry)
+        finished: set[Path] = set()
+        pruned: set[str] = set()
+        for base in sorted(groups):
+            eligible = []
+            for entry in groups[base]:
+                if entry.source in finished:
                     continue
-                source.unlink()
-            except OSError as error:
-                result.failures += 1
-                self.logger.error("Kept local %s: %s", source.name, error)
+                try:
+                    if self._can_retire(entry):
+                        eligible.append(entry)
+                        continue
+                except OSError as error:
+                    result.failures += 1
+                    self.logger.error("Kept local %s: %s", entry.source.name, error)
+                finished.add(entry.source)
+            if not eligible:
                 continue
-            result.pruned += 1
-            self.logger.info("Pruned verified local copy %s", source.name)
+            try:
+                self._flush_archive([entry.destination for entry in eligible])
+                members, fingerprints = self._verify_and_flush_backup(base)
+            except (OSError, ValueError, BackupError) as error:
+                result.failures += 1
+                self.logger.error("Cannot verify and flush copies for %s: %s", base.name, error)
+                continue
+            for entry in eligible:
+                try:
+                    if members.get(entry.copy.relative) != entry.digest:
+                        raise OSError("encrypted backup member changed before local prune")
+                    if any(self._fingerprint(path) != previous for path, previous in fingerprints):
+                        raise OSError("encrypted backup files changed before local prune")
+                    if self._can_retire(entry):
+                        entry.source.unlink()
+                        pruned.add(entry.source.name)
+                        result.pruned += 1
+                        self.logger.info("Pruned verified local copy %s", entry.source.name)
+                    finished.add(entry.source)
+                except OSError as error:
+                    result.failures += 1
+                    self.logger.error("Kept local %s: %s", entry.source.name, error)
+        return pruned
 
     def run(self, *, check_only: bool = False) -> ArchiveResult:
         result = ArchiveResult()
@@ -500,7 +628,8 @@ class LogArchiver:
             result.failures += 1
             return result
         try:
-            source_names, candidates = self._candidates(self.clock())
+            now = self.clock()
+            source_names, candidates = self._candidates(now)
         except OSError as error:
             result.failures += 1
             self.logger.error("Cannot scan log source: %s", error)
@@ -530,36 +659,13 @@ class LogArchiver:
             self.logger.error("Cannot check archive state: %s", error)
             return result
         verified = {name: copy for name, copy in (previous or {}).items() if name in source_names}
-        committed: dict[str, dict[str, Path]] | None = None
-        backed_up: set[str] = set()
-        if self.config.prune:
-            relatives = {}
-            for source in candidates:
-                try:
-                    relatives[source] = self._destination_for(source).relative_to(self.config.archive_root).as_posix()
-                except OSError:
-                    continue
-            days = {"-".join(relative.split("/")[1:4]) for relative in relatives.values()}
-            committed = self._committed_backup(days, result) if days else {}
-            if committed:
-                names = {COLLISION_SUFFIX.sub("", relative) for relative in committed}
-                backed_up = {source.name for source, relative in relatives.items() if relative in names}
-            if backed_up:
-                try:
-                    # A disk that refuses F_FULLFSYNC refuses it for every file.
-                    # Finding out before hashing keeps waiting logs on the index.
-                    fsync_path(self.config.archive_root, strict=True)
-                    fsync_path(self.config.backup_root, strict=True)
-                except OSError as error:
-                    result.failures += 1
-                    self.logger.error("Kept every Mac copy this run: cannot flush to disk: %s", error)
-                    backed_up = set()
-        archived: list[tuple[Path, FileFingerprint, Path, Path]] = []
+        backed_up, restorable = self._plan_prune(candidates, now, result) if self.config.prune else (set(), {})
+        archived: list[PruneCandidate] = []
         for source in candidates:
             cached = verified.pop(source.name, None)
             try:
                 fingerprint = self._fingerprint(source)
-                prunable = source.name in backed_up and can_prune_log(source.name)
+                prunable = source.name in backed_up
                 if (not prunable and cached is not None and cached.source == fingerprint[1:]
                         and self._archive_copy_matches(cached)):
                     verified[source.name] = cached
@@ -567,17 +673,17 @@ class LogArchiver:
                     continue
                 copy, destination, digest = self._archive_one(source, fingerprint, result)
                 # Two copies must remain: the verified Storage copy and the same
-                # bytes in a committed encrypted backup part.
-                part = committed.get(copy.relative, {}).get(digest) if prunable else None
-                if part is not None:
-                    archived.append((source, fingerprint, destination, part))
-                elif index_path is not None:
+                # bytes in an encrypted backup part proven by a restore.
+                parts = restorable.get(copy.relative, {}).get(digest) if prunable else None
+                if parts:
+                    archived.append(PruneCandidate(source, fingerprint, destination, copy, digest, parts))
+                if index_path is not None:
                     verified[source.name] = copy
             except OSError as error:
                 result.failures += 1
                 self.logger.error("Kept local %s: %s", source.name, error)
-        if archived:
-            self._prune(archived, result)
+        for name in self._prune(archived, result):
+            verified.pop(name, None)
         if index_path is not None and self._manifest_state is not None and verified != previous:
             try:
                 if not self._manifest_covers(self._stat_manifest(), self._manifest_state):
@@ -615,6 +721,32 @@ def build_logger(path: Path, *, verbose: bool = False) -> logging.Logger:
     return logger
 
 
+def report_storage_capacity(mount: Path, logger: logging.Logger) -> int | None:
+    if sys.platform != "darwin" or not mount.is_mount():
+        return None
+    try:
+        result = subprocess.run(["/usr/sbin/diskutil", "info", "-plist", str(mount)],
+                                capture_output=True, check=True, timeout=5)
+        info = plistlib.loads(result.stdout)
+        if not isinstance(info, dict) or info.get("MountPoint") != str(mount):
+            raise ValueError("diskutil did not report the archive mount")
+        free = info.get("APFSContainerFree")
+        if type(free) is not int or free < 0:
+            raise ValueError("invalid APFS capacity for the archive mount")
+    except (OSError, ValueError, plistlib.InvalidFileException, subprocess.SubprocessError):
+        logger.warning("Storage archive capacity is unavailable from diskutil")
+        return None
+    message = f"Storage archive capacity container_free_bytes={free}"
+    if free < fleet_mac.STORAGE_DAY_HEADROOM_BYTES:
+        logger.warning("%s below the historical one-day growth of up to %d bytes", message,
+                       fleet_mac.STORAGE_DAY_HEADROOM_BYTES)
+        if free == 0:
+            syslog.syslog(syslog.LOG_WARNING, f"cliproxy-log-archive: {message}")
+    else:
+        logger.info("%s", message)
+    return free
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -642,11 +774,16 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--archive-only", action="store_true", help="Keep local logs (the default)")
     mode.add_argument("--prune", action="store_true", help="Delete local logs after archive verification")
+    mode.add_argument("--hold-prune", action="store_true", help="Keep originals during scheduled archive runs")
+    mode.add_argument("--resume-prune", action="store_true", help="Clear the scheduled prune hold")
     parser.add_argument(
         "--check-only", action="store_true", help="Check mount and report eligible logs"
     )
     parser.add_argument("--verbose", action="store_true", help="Also write status to stderr")
     args = parser.parse_args()
+    hold_change = args.hold_prune or args.resume_prune
+    if hold_change and args.check_only:
+        parser.error("--check-only cannot change the scheduled prune hold")
     try:
         project_root = instance_root(__file__)
     except MissingInstanceRoot as error:
@@ -657,22 +794,65 @@ def main() -> int:
     runtime = project_root / "ops/runtime"
     logger = build_logger(runtime / "archive.log", verbose=args.verbose)
     lock_path = runtime / "archive.lock"
+    hold = runtime / "archive-prune.hold"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("w", encoding="utf-8") as lock:
+    with lock_path.open("a", encoding="utf-8") as lock:
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             logger.info("Another archive run is already active")
+            return int(hold_change)
+        if hold_change:
+            try:
+                if args.hold_prune:
+                    try:
+                        with hold.open("xb"):
+                            pass
+                    except FileExistsError:
+                        pass
+                    if not S_ISREG(hold.lstat().st_mode):
+                        raise OSError("the prune hold marker is not a regular file")
+                    fsync_path(hold)
+                    fsync_path(runtime)
+                    logger.info("Scheduled archive runs will keep Mac originals")
+                else:
+                    hold.unlink(missing_ok=True)
+                    fsync_path(runtime)
+                    logger.info("Scheduled archive runs can prune verified Mac copies")
+            except OSError as error:
+                logger.error("Could not change the scheduled prune hold: %s", error)
+                return 1
             return 0
+        try:
+            hold.lstat()
+        except FileNotFoundError:
+            prune = args.prune
+        except OSError as error:
+            logger.error("Could not check the scheduled prune hold. Keeping Mac originals: %s", error)
+            prune = False
+        else:
+            prune = False
+            if args.prune:
+                logger.info("Scheduled prune hold is active. Keeping Mac originals")
+        free = report_storage_capacity(args.mount_point, logger)
+        if free is not None and not args.check_only:
+            try:
+                fleet_mac.write_json(fleet_mac.storage_capacity_path(project_root), {
+                    "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "container_free_bytes": free,
+                })
+            except OSError as error:
+                logger.warning("Could not publish Storage capacity for the fleet monitor: %s", error)
         config = ArchiveConfig(
             source_dir=args.source if args.source is not None else project_root / "logs",
             archive_root=args.destination,
             mount_point=args.mount_point,
             min_age_seconds=args.min_age_seconds,
-            prune=args.prune,
+            prune=prune,
             index_path=runtime / "archive-index.json",
             backup_root=Path(os.environ.get("CLIPROXY_LOG_BACKUP_ROOT", DEFAULT_BACKUP_ROOT)),
             backup_mount=Path(os.environ.get("CLIPROXY_LOG_BACKUP_MOUNT", DEFAULT_BACKUP_MOUNT)),
+            prune_cursor=runtime / "archive-prune-cursor.json",
         )
         result = LogArchiver(config, logger=logger).run(check_only=args.check_only)
     return 1 if result.failures else 0

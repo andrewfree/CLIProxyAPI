@@ -1,9 +1,13 @@
 from contextlib import redirect_stderr
 from dataclasses import replace
+import errno
+import hashlib
 import io
 import logging
 import os
+import plistlib
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -59,7 +63,8 @@ class LogArchiverTest(unittest.TestCase):
         self.archive.mkdir(exist_ok=True)
         (self.archive / "SHA256SUMS").touch()
 
-    def back_up(self, *, digest: str | None = None, marker: bool = True, members: bool = True) -> None:
+    def back_up(self, *, digest: str | None = None, marker: bool = True, members: bool = True,
+                invalid_cipher: bool = False, verify: bool = True) -> None:
         """Commit an encrypted backup part per day for every manifest record not yet backed up."""
         committed = set()
         for path in self.backup.glob("*.members"):
@@ -71,13 +76,135 @@ class LogArchiverTest(unittest.TestCase):
                 day = "-".join(relative.split("/")[1:4])
                 days.setdefault(day, []).append(f"{digest or recorded}  {relative}")
         for day, lines in days.items():
+            if digest is None and marker and members and not invalid_cipher:
+                age, keygen, zstd = (shutil.which(name) for name in ("age", "age-keygen", "zstd"))
+                if not all((age, keygen, zstd)):
+                    self.skipTest("age, age-keygen and zstd are required for restore-backed pruning")
+                identity = self.root / "test-identity.agekey"
+                if not identity.exists():
+                    subprocess.run([keygen, "-o", str(identity)], check=True, capture_output=True)
+                recipient = subprocess.run([keygen, "-y", str(identity)], check=True,
+                                           capture_output=True, text=True).stdout.strip()
+                config = backup_log_archive.Config(self.archive, self.backup, self.root, recipient, age, zstd)
+                records = [tuple(line.split("  ", 1)) for line in lines]
+                base = backup_log_archive.write_part(config, day, records)
+                if verify:
+                    backup_log_archive.verify_part(config, base, identity)
+                continue
             number = 1 + len(list(self.backup.glob(f"{day}.part*.tar.zst.age")))
             base = self.backup / f"{day}.part{number:02d}"
-            Path(f"{base}.tar.zst.age").write_bytes(b"ciphertext")
+            ciphertext = b"ciphertext"
+            Path(f"{base}.tar.zst.age").write_bytes(ciphertext)
             if members:
                 Path(f"{base}.members").write_text("\n".join(lines) + "\n")
             if marker:
-                Path(f"{base}.sha256").write_text(f"{'0' * 64}  {base.name}.tar.zst.age\n")
+                ciphertext_hash = hashlib.sha256(ciphertext).hexdigest()
+                Path(f"{base}.sha256").write_text(f"{ciphertext_hash}  {base.name}.tar.zst.age\n")
+
+    def test_corrupt_ciphertext_cannot_authorize_source_prune(self) -> None:
+        source = self.write_log(
+            "v1-responses-closed--2026-11-24T120000-12345678.log", b"keep exact bytes", age_seconds=7_200
+        )
+        self.assertEqual(self.archiver(prune=False).run().archived, 1)
+        self.back_up()
+        cipher, = self.backup.glob("*.tar.zst.age")
+        ciphertext = bytearray(cipher.read_bytes())
+        ciphertext[-1] ^= 1
+        cipher.write_bytes(ciphertext)  # same size, wrong digest
+        result = self.archiver().run()
+        self.assertEqual(result.pruned, 0)
+        self.assertEqual(result.failures, 1)
+        self.assertEqual(source.read_bytes(), b"keep exact bytes")
+        self.assertEqual(cipher.read_bytes(), ciphertext)
+
+    def test_checksum_and_legacy_verification_cannot_authorize_prune(self) -> None:
+        source = self.write_log(
+            "unrestorable-closed--2026-11-24T120000-12345678.log", b"original bytes", age_seconds=7_200
+        )
+        self.assertEqual(self.archiver(prune=False).run().archived, 1)
+        self.back_up(invalid_cipher=True)
+        marker, = self.backup.glob("*.sha256")
+        ciphertext_hash = marker.read_text().split()[0]
+        marker.with_suffix(".verified").write_text(
+            f'{{"members":1,"ciphertext_sha256":"{ciphertext_hash}"}}\n'
+        )
+        self.assertEqual(self.archiver().run().pruned, 0)
+        self.assertEqual(source.read_bytes(), b"original bytes")
+
+    def test_real_backup_retains_source_until_a_matching_identity_verifies_restore(self) -> None:
+        source = self.write_log("restore-closed--2026-11-24T120000-12345678.log",
+                                b"retain through verification", age_seconds=7_200)
+        self.assertEqual(self.archiver(prune=False).run().archived, 1)
+        self.back_up(verify=False)
+        marker, = self.backup.glob("*.sha256")
+        base = marker.with_suffix("")
+        identity = self.root / "test-identity.agekey"
+        wrong = self.root / "wrong-identity.agekey"
+        subprocess.run([shutil.which("age-keygen"), "-o", str(wrong)], check=True, capture_output=True)
+        config = backup_log_archive.Config(self.archive, self.backup, self.root, "",
+                                          shutil.which("age"), shutil.which("zstd"))
+        with self.assertRaises(backup_log_archive.BackupError):
+            backup_log_archive.verify_part(config, base, wrong)
+        self.assertFalse(Path(f"{base}.verified.json").exists())
+        self.assertEqual(self.archiver().run().pruned, 0)
+        self.assertEqual(source.read_bytes(), b"retain through verification")
+
+        receipt = backup_log_archive.verify_part(config, base, identity)
+        self.assertEqual(list(receipt.members.values()), [hashlib.sha256(source.read_bytes()).hexdigest()])
+        self.assertEqual(self.archiver().run().pruned, 1)
+
+    def test_restore_receipt_rejects_rehashed_ciphertext_swapped_members_and_a_renamed_part(self) -> None:
+        source = self.write_log("target-closed--2026-11-24T120000-12345678.log", b"keep it",
+                                age_seconds=7_200)
+        self.assertEqual(self.archiver(prune=False).run().archived, 1)
+        self.back_up()
+        marker, = self.backup.glob("*.sha256")
+        base = marker.with_suffix("")
+        files = [Path(f"{base}{suffix}") for suffix in (".tar.zst.age", ".members", ".sha256", ".verified.json")]
+        cipher, members, _, receipt = files
+        original = {file: file.read_bytes() for file in files}
+        for fault in ("ciphertext with matching checksum", "swapped members", "renamed other-day receipt"):
+            with self.subTest(fault=fault):
+                if fault == "ciphertext with matching checksum":
+                    cipher.write_bytes(b"damaged ciphertext")
+                    marker.write_text(f"{hashlib.sha256(cipher.read_bytes()).hexdigest()}  {cipher.name}\n")
+                elif fault == "swapped members":
+                    members.write_text(original[members].decode().replace("target", "different"))
+                else:
+                    receipt.write_text(original[receipt].decode().replace(f'"part": "{base.name}"',
+                                                                          '"part": "2026-11-23.part01"'))
+                result = self.archiver().run()
+                self.assertEqual((result.pruned, result.failures), (0, 1))
+                self.assertEqual(source.read_bytes(), b"keep it")
+                for file, contents in original.items():
+                    file.write_bytes(contents)
+
+    def test_stage_link_prevents_an_unneeded_ciphertext_check_on_each_run(self) -> None:
+        source = self.write_log(
+            "linked-closed--2026-11-24T120000-12345678.log", b"original bytes", age_seconds=7_200
+        )
+        self.assertEqual(self.archiver(prune=False).run().archived, 1)
+        self.back_up()
+        os.link(source, self.source / ".stage")
+        with patch.object(archive_logs, "check_part", wraps=archive_logs.check_part) as check:
+            self.assertEqual(self.archiver().run().pruned, 0)
+            self.assertEqual(self.archiver().run().pruned, 0)
+        check.assert_not_called()
+        self.assertEqual(source.read_bytes(), b"original bytes")
+
+    def test_damaged_part_does_not_block_an_independent_verified_prune(self) -> None:
+        damaged = self.write_log("damaged-closed--2026-11-24T120000-12345678.log",
+                                 b"keep me", age_seconds=7_200)
+        healthy = self.write_log("healthy-closed--2026-11-24T120000-12345678.log",
+                                 b"intact backup", age_seconds=7_200 + 86_400)
+        self.assertEqual(self.archiver(prune=False).run().archived, 2)
+        self.back_up()
+        cipher = sorted(self.backup.glob("*.tar.zst.age"))[-1]
+        cipher.write_bytes(b"changed ciphertext")
+        result = self.archiver().run()
+        self.assertEqual((result.pruned, result.failures), (1, 1))
+        self.assertEqual(damaged.read_bytes(), b"keep me")
+        self.assertFalse(healthy.exists())
 
     def test_archives_and_prunes_only_old_closed_logs(self) -> None:
         old_request = self.write_log(
@@ -314,7 +441,7 @@ class LogArchiverTest(unittest.TestCase):
         copies = sorted((self.archive / "requests").rglob("*.log"))
         day = copies[0].parent
         parts = sorted(self.backup.glob("*.part*"))
-        self.assertEqual(len(parts), 3)  # ciphertext, .members and .sha256 marker
+        self.assertEqual(len(parts), 4)  # ciphertext, .members, .sha256 marker and restore receipt
         for path in (*copies, day, day.parent, day.parent.parent, self.archive / "requests",
                      self.archive, self.archive / "SHA256SUMS", *parts, self.backup):
             self.assertIn(path, flushed)
@@ -339,7 +466,7 @@ class LogArchiverTest(unittest.TestCase):
         self.assertEqual((result.pruned, result.failures), (0, 1))
         self.assertTrue(kept.exists())
 
-    def test_prune_keeps_every_copy_when_any_relied_on_part_cannot_be_flushed(self) -> None:
+    def test_prune_keeps_the_source_when_its_part_cannot_be_flushed(self) -> None:
         self.existing_archive()
         sources = [self.write_log("today-closed--2026-11-24T120000-12345678.log", b"one\n", age_seconds=7_200),
                    self.write_log("yesterday-closed--2026-11-24T120000-12345678.log", b"two\n", age_seconds=7_200 + 86_400)]
@@ -347,17 +474,16 @@ class LogArchiverTest(unittest.TestCase):
         self.back_up()
         parts = sorted(self.backup.glob("*.tar.zst.age"))
         self.assertEqual(len(parts), 2)
-        for failing in parts:
-            with self.subTest(part=failing.name):
-                def fail_on_one_part(path: Path, *, strict: bool = False, failing: Path = failing) -> None:
-                    if path == failing:
-                        raise OSError("card error")
+        def fail_on_one_part(path: Path, *, strict: bool = False) -> None:
+            if path == parts[-1]:
+                raise OSError("card error")
 
-                with patch.object(archive_logs, "fsync_path", side_effect=fail_on_one_part):
-                    result = self.archiver().run()
+        with patch.object(archive_logs, "fsync_path", side_effect=fail_on_one_part):
+            result = self.archiver().run()
 
-                self.assertEqual((result.pruned, result.failures), (0, 1))
-                self.assertTrue(all(source.exists() for source in sources))
+        self.assertEqual((result.pruned, result.failures), (1, 1))
+        self.assertTrue(sources[0].exists())
+        self.assertFalse(sources[1].exists())
 
     def test_prune_uses_f_fullfsync_and_keeps_the_copy_when_it_fails(self) -> None:
         self.existing_archive()
@@ -891,6 +1017,141 @@ class LogArchiverTest(unittest.TestCase):
         self.assertEqual(exit_.exception.code, 2)
         self.assertIn("not allowed with argument --archive-only", stderr.getvalue())
 
+    def test_scheduled_prune_bounds_each_pass_and_rotates_past_a_damaged_part(self) -> None:
+        self.now = time.time()
+        damaged = self.write_log("damaged-closed--2026-11-24T120000-12345678.log",
+                                 b"old part", age_seconds=7_200 + 86_400)
+        healthy = self.write_log("healthy-closed--2026-11-24T120000-12345678.log",
+                                 b"newer part", age_seconds=7_200)
+        self.assertEqual(self.archiver(prune=False).run().archived, 2)
+        self.back_up()
+        sorted(self.backup.glob("*.tar.zst.age"))[0].write_bytes(b"invalid ciphertext")
+        env = {"CLIPROXY_ROOT": str(self.root), "CLIPROXY_LOG_ARCHIVE_ROOT": str(self.archive),
+               "CLIPROXY_LOG_ARCHIVE_MOUNT": str(self.root), "CLIPROXY_LOG_BACKUP_ROOT": str(self.backup),
+               "CLIPROXY_LOG_BACKUP_MOUNT": str(self.root)}
+        with (patch.dict(os.environ, env, clear=True),
+              patch.object(sys, "argv", ["archive_logs.py", "--prune"]),
+              patch.object(Path, "is_mount", return_value=True),
+              patch.object(archive_logs, "build_logger", return_value=self.logger),
+              patch.object(archive_logs, "report_storage_capacity", return_value=None),
+              patch.object(archive_logs, "check_part", wraps=archive_logs.check_part) as verify):
+            self.assertEqual(archive_logs.main(), 1)
+            self.assertTrue(healthy.exists())
+            self.assertEqual(verify.call_count, 1)
+            self.assertEqual(archive_logs.main(), 0)
+            self.assertEqual(verify.call_count, 2)
+        self.assertEqual(damaged.read_bytes(), b"old part")
+        self.assertFalse(healthy.exists())
+
+    def test_scheduled_prune_hashes_only_the_selected_indexed_part(self) -> None:
+        sources = [
+            self.write_log(f"log{index}-closed--2026-11-24T120000-12345678.log",
+                           f"sample log {index}".encode(), age_seconds=7_200 + 86_400 * index)
+            for index in range(4)
+        ]
+        self.assertEqual(self.archiver(prune=False).run().archived, 4)
+        self.back_up()
+        cursor = self.index.parent / "archive-prune-cursor.json"
+        parts = sorted(path.with_suffix("") for path in self.backup.glob("*.sha256"))
+
+        for source, part in zip(reversed(sources), parts, strict=True):
+            with self.subTest(part=part.name):
+                job = self.archiver(prune_cursor=cursor)
+                destination = job._destination_for(source)
+                with (patch.object(LogArchiver, "_sha256", wraps=LogArchiver._sha256) as sha256,
+                      patch.object(archive_logs, "check_part", wraps=archive_logs.check_part) as check):
+                    result = job.run()
+
+                check.assert_called_once_with(part)
+                self.assertEqual([call.args[0] for call in sha256.call_args_list], [source, destination])
+                self.assertEqual((result.pruned, result.failures), (1, 0))
+                self.assertFalse(source.exists())
+
+    def test_scheduled_prune_rotates_when_cursor_writes_fail(self) -> None:
+        damaged = self.write_log("damaged-closed--2026-11-24T120000-12345678.log",
+                                 b"old part", age_seconds=7_200 + 86_400)
+        healthy = self.write_log("healthy-closed--2026-11-24T120000-12345678.log",
+                                 b"newer part", age_seconds=7_200)
+        self.assertEqual(self.archiver(prune=False).run().archived, 2)
+        self.back_up()
+        first, second = sorted(path.with_suffix("") for path in self.backup.glob("*.sha256"))
+        Path(f"{first}.tar.zst.age").write_bytes(b"damaged test ciphertext")
+        cursor = self.index.parent / "archive-prune-cursor.json"
+
+        with (patch.object(archive_logs.fleet_mac, "write_json", side_effect=OSError(errno.ENOSPC, "cursor disk full")),
+              patch.object(archive_logs, "check_part", wraps=archive_logs.check_part) as check,
+              patch.object(LogArchiver, "_sha256", wraps=LogArchiver._sha256) as sha256,
+              self.assertLogs(self.logger, "WARNING") as logs):
+            first_result = self.archiver(prune_cursor=cursor).run()
+            self.assertTrue(healthy.exists())
+            self.now += 300
+            second_result = self.archiver(prune_cursor=cursor).run()
+
+        self.assertEqual([call.args[0] for call in check.call_args_list], [first, second])
+        self.assertEqual([call.args[0] for call in sha256.call_args_list if call.args[0].parent == self.source],
+                         [damaged, healthy])
+        self.assertEqual((first_result.pruned, second_result.pruned), (0, 1))
+        self.assertEqual((first_result.failures, second_result.failures), (2, 1))
+        self.assertTrue(any("Could not save the prune cursor" in line for line in logs.output))
+        self.assertEqual(damaged.read_bytes(), b"old part")
+        self.assertFalse(healthy.exists())
+        self.assertFalse(cursor.exists())
+
+    def test_scheduled_prune_respects_archive_only_hold(self) -> None:
+        source = self.source / "v1-responses-closed--2026-11-24T120000-12345678.log"
+        source.write_bytes(b"verify exact original")
+        old = time.time() - 7_200
+        os.utime(source, (old, old))
+        self.assertEqual(self.archiver(prune=False).run().archived, 1)
+        self.back_up()
+        env = {"CLIPROXY_ROOT": str(self.root), "CLIPROXY_LOG_SOURCE": str(self.source),
+               "CLIPROXY_LOG_ARCHIVE_ROOT": str(self.archive), "CLIPROXY_LOG_ARCHIVE_MOUNT": str(self.root),
+               "CLIPROXY_LOG_BACKUP_ROOT": str(self.backup), "CLIPROXY_LOG_BACKUP_MOUNT": str(self.root)}
+
+        def invoke(flag):
+            with (patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["archive_logs.py", flag]),
+                  patch.object(Path, "is_mount", return_value=True),
+                  patch.object(archive_logs, "build_logger", return_value=self.logger)):
+                return archive_logs.main()
+
+        hold = self.index.parent / "archive-prune.hold"
+        self.assertEqual(invoke("--hold-prune"), 0)
+        self.assertTrue(hold.is_file())
+        self.assertEqual(invoke("--prune"), 0)
+        self.assertEqual(source.read_bytes(), b"verify exact original")
+        self.assertEqual(invoke("--resume-prune"), 0)
+        self.assertFalse(hold.exists())
+        self.assertEqual(invoke("--prune"), 0)
+        self.assertFalse(source.exists())
+        self.assertEqual(next((self.archive / "requests").rglob(source.name)).read_bytes(), b"verify exact original")
+
+    def test_full_storage_reports_actual_container_capacity(self) -> None:
+        diskutil = subprocess.CompletedProcess([], 0, plistlib.dumps({
+            "MountPoint": str(self.root), "APFSContainerFree": 0, "FreeSpace": 100_000_000_000,
+        }))
+        argv = ["archive_logs.py", "--check-only", "--mount-point", str(self.root)]
+        with (patch.dict(os.environ, {"CLIPROXY_ROOT": str(self.root)}), patch.object(sys, "argv", argv),
+              patch.object(sys, "platform", "darwin"), patch.object(Path, "is_mount", return_value=True),
+              patch.object(subprocess, "run", return_value=diskutil),
+              patch("syslog.syslog") as system_log, patch.object(archive_logs, "build_logger", return_value=self.logger),
+              patch.object(LogArchiver, "run", return_value=archive_logs.ArchiveResult()),
+              self.assertLogs(self.logger, level="WARNING") as logs):
+            self.assertEqual(archive_logs.main(), 0)
+        self.assertIn("container_free_bytes=0", logs.output[0])
+        self.assertIn("container_free_bytes=0", system_log.call_args.args[1])
+
+    def test_archive_run_publishes_capacity_sample_for_monitor(self) -> None:
+        self.existing_archive()
+        with (patch.dict(os.environ, {"CLIPROXY_ROOT": str(self.root)}, clear=True),
+              patch.object(sys, "argv", ["archive_logs.py", "--archive-only", "--destination",
+                                        str(self.archive), "--mount-point", str(self.root)]),
+              patch.object(Path, "is_mount", return_value=True),
+              patch.object(archive_logs, "report_storage_capacity", return_value=0),
+              patch.object(archive_logs, "build_logger", return_value=self.logger)):
+            self.assertEqual(archive_logs.main(), 0)
+        receipt = self.index.parent / "archive-storage-capacity.json"
+        self.assertIn('"container_free_bytes": 0', receipt.read_text())
+
     def test_unmounted_destination_never_prunes(self) -> None:
         source = self.write_log(
             "v1-responses-unmounted.log", b"keep me\n", age_seconds=7_200
@@ -923,7 +1184,9 @@ class DefaultDestinationTest(unittest.TestCase):
     def test_defaults_match_the_shipped_launch_agent(self):
         import plistlib
         plist_path = Path(__file__).resolve().parent / "com.rever.cliproxy-log-archive.plist"
-        environment = plistlib.loads(plist_path.read_bytes())["EnvironmentVariables"]
+        launch_agent = plistlib.loads(plist_path.read_bytes())
+        environment = launch_agent["EnvironmentVariables"]
+        self.assertEqual(archive_logs.SCHEDULE_INTERVAL_SECONDS, launch_agent["StartInterval"])
         self.assertEqual(str(archive_logs.DEFAULT_ARCHIVE_ROOT), environment["CLIPROXY_LOG_ARCHIVE_ROOT"])
         self.assertEqual(str(archive_logs.DEFAULT_MOUNT_POINT), environment["CLIPROXY_LOG_ARCHIVE_MOUNT"])
 

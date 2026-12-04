@@ -19,6 +19,7 @@ MAX_AGE = 20 * 60
 POLL_INTERVAL = 300
 MAX_TEXT_ATTEMPTS = 2
 MAX_MAINTENANCE_MINUTES = 240
+MAINTENANCE_LOCK_WAIT = 30
 MAINTENANCE_STATE = "heartbeat-maintenance.json"
 MINT = "olerever@mint"
 MINT_SCRIPT = "/usr/bin/python3 -I -B ~/.local/lib/cliproxy-fleet-heartbeat/fleet_heartbeat.py"
@@ -80,7 +81,7 @@ def mint_status(state, now, sample=None, *, sync=False):
         write_state(path, current)
     age = now - (current["checked_at"] or current["first_seen"])
     synced_at = current.get("synced_at")
-    status = "waiting" if synced_at is None else "stale" if age > MAX_AGE else "fresh"
+    status = "waiting" if current["checked_at"] is None else "stale" if age > MAX_AGE else "fresh"
     return {"status": status, "checked_at": current["checked_at"], "synced_at": synced_at}
 
 
@@ -93,8 +94,10 @@ def ask_mint(snapshot, now):
         input=f"{snapshot or '-'}\n", text=True, capture_output=True, check=True, timeout=15,
     )
     status = json.loads(result.stdout)
-    if (not isinstance(status, dict) or status.get("status") not in ("fresh", "stale")
-            or type(status.get("synced_at")) is not int):
+    if (not isinstance(status, dict) or status.get("status") not in ("fresh", "stale", "waiting")
+            or type(status.get("synced_at")) is not int
+            or (status.get("checked_at") is not None and type(status["checked_at"]) is not int)
+            or (status["status"] == "waiting") != (status.get("checked_at") is None)):
         raise ValueError("Mint returned an invalid heartbeat status")
     if abs(status["synced_at"] - now) > 60:
         raise ValueError("Mint and Mac heartbeat clocks differ")
@@ -174,7 +177,7 @@ def check_heartbeat(runtime, now):
     receipt_path = runtime / "heartbeat-alert.json"
     try:
         watch = read_state(watch_path, {})
-        for field in ("first_seen", "checked_at", "peer_failed_at", "wake_failed_at"):
+        for field in ("first_seen", "checked_at", "peer_failed_at", "wake_failed_at", "notification_failed_at"):
             if field not in watch or (field == "checked_at" and watch[field] is None):
                 continue
             timestamp = watch[field]
@@ -224,6 +227,24 @@ def check_heartbeat(runtime, now):
     else:
         watch.pop("peer_failed_at", None)
         watch.pop("peer_warned", None)
+
+    try:
+        delivery = read_state(runtime / "health.json", {}).get("last_notification")
+        delivery_status = delivery.get("status") if isinstance(delivery, dict) else None
+    except STATE_ERRORS:
+        delivery_status = None
+    if delivery_status == "sent":
+        watch.pop("notification_failed_at", None)
+        watch.pop("notification_warned", None)
+    delivery_failed = (delivery_status in ("not-sent", "unconfirmed", "attempting")
+                       or "notification_failed_at" in watch)
+    if delivery_failed:
+        failed_since = max(watch.setdefault("notification_failed_at", now), awake or now)
+        watch["notification_failed_at"] = min(failed_since, now)
+        warn = now - failed_since > MAX_AGE and not watch.get("notification_warned")
+        if report_failure("Fleet monitor notification delivery has not succeeded. Check the monitor and Text Me logs.",
+                          desktop=warn):
+            watch["notification_warned"] = True
     write_state(watch_path, watch)
 
     if awake is None:
@@ -310,11 +331,19 @@ def deliver_alert(receipt_path, receipt, peer_failed):
 def relay(runtime, *, maintenance_minutes=None):
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
     with os.fdopen(os.open(runtime / "heartbeat-alert.lock", os.O_CREAT | os.O_WRONLY, 0o600), "w") as lock:
-        try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            report_failure("Fleet heartbeat relay is already running.")
-            return 1
+        deadline = time.monotonic() + MAINTENANCE_LOCK_WAIT if maintenance_minutes is not None else None
+        while True:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if maintenance_minutes is None:
+                    report_failure("Fleet heartbeat relay is already running.")
+                    return 1
+                if time.monotonic() >= deadline:
+                    report_failure("Fleet heartbeat relay is still running after 30 seconds. Retry the maintenance command.")
+                    return 1
+                time.sleep(0.1)
         now = int(time.time())
         marker = runtime / MAINTENANCE_STATE
         if maintenance_minutes is not None:
