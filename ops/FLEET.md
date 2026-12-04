@@ -580,11 +580,14 @@ and the previous Mac-local calendar day's Claude and Codex `app-server`
 starts on the Mac fallback. Each launcher records a start after selecting
 fallback and receiving Node's `spawn` event. This confirms the OS started
 the child process. Application readiness and upstream requests are separate.
-The monitor reads `failover-starts.jsonl` and `codex-failover-starts.jsonl`.
-Existing routing decisions do not contribute to the count. It skips malformed,
-incomplete, and oversized rows. A missing log contributes zero recorded starts.
-An unreadable log or one larger than 8 MiB is reported as unavailable. If the
-Mac was asleep, the next tick catches up that day's summary. Z.ai windows are named by type
+The monitor reads `failover-starts-YYYY-MM-DD.jsonl` and
+`codex-failover-starts-YYYY-MM-DD.jsonl` for the UTC dates that overlap that
+local day. It also reads the original undated start logs, which stay in place.
+Each read uses the file size at open and bounded memory. Routing decisions
+are recorded separately. The monitor skips malformed, incomplete, and
+oversized rows. A missing log contributes zero and an unreadable log makes
+the count unavailable. A launcher write failure emits a warning to stderr.
+If the Mac was asleep, the next tick catches up that day's summary. Z.ai windows are named by type
 and length (`credits-5h`, `credits-1w`, `mcp-monthly`) using the unit codes in
 CodexBar's Z.ai plugin, so a weekly Z.ai window warns at 90%. Unknown codes keep
 an opaque name, and windows of unknown length or between a day and a week alert
@@ -639,6 +642,9 @@ completed monitor snapshot before clearing the heartbeat maintenance hold.
 If the wait fails, inspect the monitor log and LaunchAgent status. The hold
 expires on its own, so the heartbeat can still catch a monitor left stopped.
 A heartbeat can retry a pending text from an earlier outage after the hold.
+The maintenance command waits up to 30 seconds for an active relay run. If it
+still reports that the relay is running, retry the command after that run
+ends; a failed clear leaves the hold in place until it expires.
 
 ```bash
 bash <<'BASH'
@@ -725,6 +731,9 @@ watch dies or the hold expires before the monitor returns, the heartbeat can
 alert on a stale monitor. When maintenance ends, follow
 [Install or resume on the Mac](#install-or-resume-on-the-mac) with the
 installed monitor plist.
+The maintenance command waits up to 30 seconds for the relay lock. If it
+still fails because the relay is running, retry the pause block after that
+run ends. The failed block leaves the monitor loaded.
 
 ```bash
 bash <<'BASH'
@@ -758,8 +767,9 @@ A separate M5 LaunchAgent checks the timestamp in the monitor's
 `health.json` every five minutes. Staleness requires 20 minutes of age and
 20 minutes since the Mac last woke or booted. The relay sends the timestamp
 to Mint over the existing tailnet SSH connection to record what Mint saw.
-Mint serves this check on demand. The M5 owns alerting, so a Mint timer
-would repeat the freshness calculation without adding a delivery path.
+Mint serves this check on demand; it has no scheduled check of `synced_at`
+or configured alert delivery independent of the M5. A missing Mint monitor
+timestamp cannot confirm that the M5 snapshot is fresh.
 
 When Mint cannot confirm a snapshot, the M5 judges its age locally using
 the same 20-minute threshold. A stale snapshot triggers a text with its age
@@ -783,9 +793,21 @@ Me service.
 The M5 relay logs failed checks and delivery attempts to
 `~/Library/Logs/cliproxy-fleet-heartbeat.log`. It also asks macOS Notification
 Center to report a sustained Mint failure or a failed Text Me attempt.
+It also warns once after 20 awake minutes of unsuccessful or unconfirmed
+monitor notification delivery, even while monitor snapshots remain fresh.
+A confirmed successful monitor delivery rearms that warning. This watches
+the monitor's recorded delivery outcomes; it does not test an idle Text Me
+service before a notification is attempted.
 Its observations and current delivery receipt are in
 `ops/runtime/fleet/heartbeat-watch.json` and
 `ops/runtime/fleet/heartbeat-alert.json` under the instance root.
+
+The watcher shares the M5, its GUI login session and Text Me service with
+the monitor. A powered-off, hung, logged-out or sleeping M5 cannot run this
+watcher or show its desktop warnings. Nothing independently checks whether
+the relay itself is loaded and syncing. Mint's `synced_at` could support a
+separately approved remote watchdog with an independent notification path;
+that service and its delivery setup are outside this installation.
 
 After live approval, run this block from the source checkout on the M5
 at the merged commit. The preflight checks the committed plist and Text Me
@@ -793,6 +815,8 @@ before shipping. It verifies the Mint helper and shipped plist before
 replacing a loaded LaunchAgent. Immediately before bootstrap it requires a
 loaded monitor and a snapshot at most ten minutes old. Clear any maintenance
 hold after confirming a fresh snapshot, or wait for it to expire before install.
+Failure cleanup is armed before shipping the M5 bundle so every later failure
+disables and unloads the unqualified relay.
 
 ```bash
 bash <<'BASH'
@@ -853,6 +877,7 @@ mv -f "$staged" "$target/fleet_heartbeat.py"
 mint_watch='/usr/bin/python3 -I -B ~/.local/lib/cliproxy-fleet-heartbeat/fleet_heartbeat.py watch'
 ssh -n "${ssh_opts[@]}" "$mint" "$mint_watch" >/dev/null
 
+qualification_pending=1
 python3 ops/fleetctl.py ship --host m5 --commit "$commit" --apply
 plutil -lint "$bundle/$label.plist"
 if launchctl print "$job" >/dev/null 2>&1; then
@@ -868,7 +893,6 @@ install -m 644 "$bundle/$label.plist" "$agent"
 before_sync=$(ssh -n "${ssh_opts[@]}" "$mint" "$mint_watch" | /usr/bin/python3 -c 'import json, sys; print(json.load(sys.stdin)["synced_at"] or 0)')
 # Mint records seconds. Give the first relay run its own sync timestamp.
 sleep 1
-qualification_pending=1
 launchctl enable "$job"
 started=$(date +%s)
 launchctl print "$domain/com.rever.cliproxy-fleet-monitor" >/dev/null

@@ -641,16 +641,80 @@ class MonitorTests(unittest.TestCase):
             finally:
                 system_time.tzset()
 
-    def test_previous_day_failovers_refuses_partial_counts_from_oversize_logs(self):
+    def test_previous_day_failovers_reads_explicit_start_logs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            configured = runtime / "custom"
+            configured.mkdir()
+            row = {"ts": "2026-11-17T12:00:00Z", "event": "fallback_start", "child_pid": 123}
+            claude = configured / "claude.jsonl"
+            codex = configured / "codex.jsonl"
+            monitor.append_history(claude, [row])
+            monitor.append_history(codex, [row, row])
+            with patch.dict(os.environ, {"CLIPROXY_FAILOVER_STARTS_LOG": str(claude),
+                                         "CLIPROXY_CODEX_FAILOVER_STARTS_LOG": str(codex)}):
+                self.assertEqual(monitor.previous_day_failovers(runtime, date(2026, 11, 18)),
+                                 {"Claude": 1, "Codex": 2})
+
+    def test_previous_day_failovers_counts_large_legacy_logs_without_changing_them(self):
         with tempfile.TemporaryDirectory() as directory:
             runtime = Path(directory)
             log = runtime / "failover-starts.jsonl"
-            with log.open("wb") as stream:
-                stream.seek(monitor.START_LOG_LIMIT)
+            monitor.append_history(log, [
+                {"ts": "2026-11-17T13:00:00Z", "event": "fallback_start", "child_pid": 456},
+            ])
+            with log.open("r+b") as stream:
+                stream.seek(8 * 1024 * 1024)
                 stream.write(b"\n")
             monitor.append_history(log, [
                 {"ts": "2026-11-17T12:00:00Z", "event": "fallback_start", "child_pid": 123},
             ])
+            before = log.read_bytes()
+            self.assertEqual(monitor.previous_day_failovers(runtime, date(2026, 11, 18)),
+                             {"Claude": 2, "Codex": 0})
+            self.assertEqual(log.read_bytes(), before)
+
+    def test_previous_day_failovers_combines_utc_shards_and_legacy_across_dst(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            row = {"event": "fallback_start", "child_pid": 123}
+            monitor.append_history(runtime / "failover-starts.jsonl", [
+                dict(row, ts="2026-11-01T07:00:00Z"),
+            ])
+            monitor.append_history(runtime / "failover-starts-2026-11-01.jsonl", [
+                dict(row, ts="2026-11-01T06:59:59Z"),
+                dict(row, ts="2026-11-01T22:00:00Z"),
+                dict(row, ts="2026-11-01T08:00:00Z"),  # Out of timestamp order.
+            ])
+            monitor.append_history(runtime / "failover-starts-2026-11-02.jsonl", [
+                dict(row, ts="2026-11-02T07:59:59Z"),
+                dict(row, ts="2026-11-02T08:00:00Z"),
+            ])
+            try:
+                with patch.dict(os.environ, {"TZ": "America/Los_Angeles"}):
+                    system_time.tzset()
+                    self.assertEqual(monitor.previous_day_failovers(runtime, date(2026, 11, 2)),
+                                     {"Claude": 4, "Codex": 0})
+            finally:
+                system_time.tzset()
+
+    def test_previous_day_failovers_skips_an_entire_oversized_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            row = {"ts": "2026-11-17T12:00:00Z", "event": "fallback_start", "child_pid": 123}
+            encoded = json.dumps(row).encode() + b"\n"
+            (runtime / "failover-starts-2026-11-17.jsonl").write_bytes(
+                b"x" * (monitor.START_ROW_LIMIT + 1) + encoded + encoded)
+            self.assertEqual(monitor.previous_day_failovers(runtime, date(2026, 11, 18)),
+                             {"Claude": 1, "Codex": 0})
+
+    def test_previous_day_failovers_refuses_counts_if_a_day_shard_is_unreadable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            monitor.append_history(runtime / "failover-starts.jsonl", [
+                {"ts": "2026-11-17T12:00:00Z", "event": "fallback_start", "child_pid": 123},
+            ])
+            (runtime / "failover-starts-2026-11-17.jsonl").mkdir()
             self.assertEqual(monitor.previous_day_failovers(runtime, date(2026, 11, 18)),
                              {"Claude": None, "Codex": 0})
 

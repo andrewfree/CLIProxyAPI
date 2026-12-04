@@ -148,6 +148,13 @@ transitions are appended to `ops/runtime/fleet/failover.jsonl` (ignored by git;
 `CLIPROXY_FAILOVER_LOG` overrides the path) as one JSON line each, with no
 request bodies, URLs or keys.
 
+Confirmed Claude and Codex fallback starts have separate, UTC-dated files in
+the same runtime directory. Changing a decision log path leaves the start
+files in that directory. For a drill that needs separate start files, set
+`CLIPROXY_FAILOVER_STARTS_LOG` or `CLIPROXY_CODEX_FAILOVER_STARTS_LOG` to the same
+absolute base path in the launcher and the monitor. The launcher adds a UTC
+date suffix. The monitor also reads the undated file at that base path.
+
 Turn failover on or off for one pool profile with `set_pool_fallback.mjs`.
 It changes only `CLIPROXY_BASE_URL` and `CLIPROXY_FALLBACK_URL`. T3 returns
 the profile's key redacted, so the tool stores the key passed on stdin again
@@ -670,8 +677,8 @@ lock, wait for that run to finish and retry the hold command.
 
 ```sh
 cd /Users/rever/cliproxy
-CLIPROXY_ROOT="$PWD" /opt/homebrew/bin/python3 /Users/rever/cliproxy-live/ops/archive_logs.py --hold-prune --verbose
-test -f ops/runtime/archive-prune.hold
+CLIPROXY_ROOT="$PWD" /opt/homebrew/bin/python3 /Users/rever/cliproxy-live/ops/archive_logs.py --hold-prune --verbose &&
+  test -f ops/runtime/archive-prune.hold
 ```
 
 The hold has no time limit. After the drill and with approval, run the same

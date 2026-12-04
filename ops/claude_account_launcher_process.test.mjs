@@ -107,7 +107,7 @@ async function waitFor(predicate, label, ms = 15000) {
   }
 }
 
-async function run(t, { binary, args = [], env = {} }) {
+async function run(t, { binary, args = [], env = {}, source = launcher }) {
   const upstream = net.createServer((socket) => socket.destroy());
   upstream.listen(0, "127.0.0.1");
   await new Promise((resolve, reject) => { upstream.once("listening", resolve); upstream.once("error", reject); });
@@ -121,7 +121,7 @@ async function run(t, { binary, args = [], env = {} }) {
     ...env,
   };
   for (const [name, value] of Object.entries(childEnv)) if (value === null) delete childEnv[name];
-  const proc = spawn(launcher, args, { stdio: ["ignore", "pipe", "pipe"], env: childEnv });
+  const proc = spawn(source, args, { stdio: ["ignore", "pipe", "pipe"], env: childEnv });
   let stdout = "";
   let stderr = "";
   proc.stdout.on("data", (chunk) => { stdout += chunk; });
@@ -272,6 +272,47 @@ test("without a fallback, the connect timeout variable is ignored", async (t) =>
   assert.ok(r.ready());
 });
 
+test("a failed fallback-start append warns without stopping Claude", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "launcher-log-failure-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const blocked = path.join(dir, "blocked");
+  fs.writeFileSync(blocked, "fixture");
+  const r = await launchWith(t, {
+    CLIPROXY_CLAUDE_ROUTE: "shared-pool", CLIPROXY_ACCOUNT_PREFIX: null,
+    CLIPROXY_FALLBACK_URL: "http://127.0.0.1:9",
+    CLIPROXY_FAILOVER_LOG: path.join(blocked, "failover.jsonl"),
+    CLIPROXY_FAILOVER_STARTS_LOG: path.join(blocked, "starts.jsonl"),
+  }, "exit", "0");
+  assert.deepEqual(await withDeadline(r.exited, 15000, "launcher exit"), { code: 0, signal: null });
+  assert.ok(r.ready());
+  assert.match(r.stderr(), /Unable to log the Claude fallback start\./);
+  assert.doesNotMatch(r.stderr(), /ENOTDIR|blocked|fixture/);
+});
+
+test("decision-log overrides preserve the canonical Claude start telemetry path", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "launcher-canonical-starts-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "claude_account_launcher.mjs");
+  fs.copyFileSync(launcher, source);
+  const logFile = path.join(dir, "custom", "decision.jsonl");
+  const r = await run(t, {
+    source, binary: "/bin/echo", args: ["started"],
+    env: {
+      CLIPROXY_CLAUDE_ROUTE: "shared-pool", CLIPROXY_ACCOUNT_PREFIX: null,
+      CLIPROXY_FALLBACK_URL: "http://127.0.0.1:9", CLIPROXY_FAILOVER_LOG: logFile,
+      CLIPROXY_FAILOVER_STARTS_LOG: null,
+    },
+  });
+  assert.deepEqual(await withDeadline(r.exited, 15000, "launcher exit"), { code: 0, signal: null });
+  assert.match(r.stdout(), /started/);
+  const telemetry = path.join(dir, "runtime", "fleet");
+  const [file] = fs.readdirSync(telemetry);
+  const entry = JSON.parse(fs.readFileSync(path.join(telemetry, file), "utf8"));
+  assert.equal(file, `failover-starts-${entry.ts.slice(0, 10)}.jsonl`);
+  assert.equal(entry.event, "fallback_start");
+  assert.equal(fs.existsSync(logFile.replace(/\.jsonl$/, "-starts.jsonl")), false);
+});
+
 test("with a fallback, an unhealthy primary sends Claude's first request to the fallback", async (t) => {
   const fallback = http.createServer((_req, res) => res.end('{"input_tokens":1}'));
   fallback.listen(0, "127.0.0.1");
@@ -280,10 +321,12 @@ test("with a fallback, an unhealthy primary sends Claude's first request to the 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "launcher-failover-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const logFile = path.join(dir, "failover.jsonl");
+  const startsBase = path.join(dir, "telemetry", "starts.jsonl");
   // The default primary resets every connection, so its health probe fails.
   const r = await launchWith(t, {
     CLIPROXY_CLAUDE_ROUTE: "shared-pool", CLIPROXY_ACCOUNT_PREFIX: null,
     CLIPROXY_FALLBACK_URL: `http://127.0.0.1:${fallback.address().port}`, CLIPROXY_FAILOVER_LOG: logFile,
+    CLIPROXY_FAILOVER_STARTS_LOG: startsBase,
   }, "count");
   assert.deepEqual(await withDeadline(r.exited, 15000, "launcher exit"), { code: 0, signal: null });
   assert.match(r.stdout(), /RESULT host=fallback status=200 body=\{"input_tokens":1\}/);
@@ -292,8 +335,10 @@ test("with a fallback, an unhealthy primary sends Claude's first request to the 
   assert.equal(entry.event, "primary_down");
   assert.equal(entry.reason, "startup_probe");
   assert.equal((fs.statSync(logFile).mode & 0o777).toString(8), "600");
-  const startsFile = path.join(dir, "failover-starts.jsonl");
+  const [filename] = fs.readdirSync(path.dirname(startsBase));
+  const startsFile = path.join(path.dirname(startsBase), filename);
   const { ts, ...start } = JSON.parse(fs.readFileSync(startsFile, "utf8"));
+  assert.equal(filename, `starts-${ts.slice(0, 10)}.jsonl`);
   assert.ok(Number.isFinite(Date.parse(ts)));
   assert.deepEqual(start, { pid: r.proc.pid, event: "fallback_start", child_pid: r.ready().pid });
   assert.equal(fs.statSync(startsFile).mode & 0o777, 0o600);

@@ -7,12 +7,12 @@ from copy import deepcopy
 from datetime import datetime, time as local_time, timedelta, timezone
 import fcntl
 import http.client
-from io import BytesIO
 import json
 import os
 from pathlib import Path
 import secrets
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -31,7 +31,6 @@ PARITY_TIMEOUT = 105
 TEXT_TIMEOUT = 12
 PARITY_INTERVAL = 3600
 DAILY_AT = local_time(9)
-START_LOG_LIMIT = 8 * 1024 * 1024
 START_ROW_LIMIT = 4096
 CLAUDE_MIN_INTERVAL = 300
 CLAUDE_RATE_LIMIT_BACKOFF = 1200
@@ -462,28 +461,24 @@ def summary_records(state, records, now):
     return displayed
 
 
-def previous_day_failovers(runtime, day):
-    previous_day = day - timedelta(days=1)
-    start = datetime.combine(previous_day, local_time()).astimezone()
-    end = datetime.combine(day, local_time()).astimezone()
-    counts = {}
-    for provider, filename in (("Claude", "failover-starts.jsonl"), ("Codex", "codex-failover-starts.jsonl")):
-        counts[provider] = 0
-        try:
-            with (runtime / filename).open("rb") as stream:
-                data = stream.read(START_LOG_LIMIT + 1)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            counts[provider] = None
-            continue
-        # Concurrent launchers can append out of timestamp order. A partial
-        # scan cannot establish the day's total.
-        if len(data) > START_LOG_LIMIT:
-            counts[provider] = None
-            continue
-        for line in BytesIO(data):
-            if len(line) > START_ROW_LIMIT or not line.endswith(b"\n"):
+def start_log_count(file, start, end):
+    count = 0
+    with file.open("rb") as stream:
+        snapshot = os.fstat(stream.fileno())
+        if not stat.S_ISREG(snapshot.st_mode):
+            raise OSError("Start log is not a regular file")
+        remaining = snapshot.st_size
+        oversized = False
+        # Read the complete size observed at open, including out-of-order events.
+        # Limit every read so even a damaged, unbounded row cannot grow memory.
+        while remaining:
+            line = stream.readline(min(START_ROW_LIMIT + 1, remaining))
+            if not line:
+                raise OSError("Start log was truncated during read")
+            remaining -= len(line)
+            complete = line.endswith(b"\n")
+            if oversized or len(line) > START_ROW_LIMIT or not complete:
+                oversized = not complete
                 continue
             try:
                 row = json.loads(line)
@@ -496,7 +491,36 @@ def previous_day_failovers(runtime, day):
                 continue
             at = probes.timestamp(row.get("ts"))
             if at is not None and start <= at < end:
-                counts[provider] += 1
+                count += 1
+    return count
+
+
+def previous_day_failovers(runtime, day):
+    previous_day = day - timedelta(days=1)
+    start = datetime.combine(previous_day, local_time()).astimezone()
+    end = datetime.combine(day, local_time()).astimezone()
+    first_utc_day = start.astimezone(timezone.utc).date()
+    last_utc_day = (end.astimezone(timezone.utc) - timedelta(microseconds=1)).date()
+    counts = {}
+    for provider, setting, filename in (
+            ("Claude", "CLIPROXY_FAILOVER_STARTS_LOG", "failover-starts.jsonl"),
+            ("Codex", "CLIPROXY_CODEX_FAILOVER_STARTS_LOG", "codex-failover-starts.jsonl")):
+        base = Path(os.environ.get(setting) or runtime / filename)
+        prefix = base.name[:-6] if base.name.endswith(".jsonl") else base.name
+        files = [base]  # Preserve and count starts written by older launchers.
+        utc_day = first_utc_day
+        while utc_day <= last_utc_day:
+            files.append(base.with_name(f"{prefix}-{utc_day.isoformat()}.jsonl"))
+            utc_day += timedelta(days=1)
+        counts[provider] = 0
+        for file in files:
+            try:
+                counts[provider] += start_log_count(file, start, end)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                counts[provider] = None
+                break
     return counts
 
 

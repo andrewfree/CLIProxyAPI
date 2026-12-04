@@ -124,12 +124,14 @@ const realClock = {
 };
 
 // Failover logs hold no request bodies, URLs or keys.
-function failoverLog(file) {
+function failoverLog(file, { partitionByDay = false, warning } = {}) {
   return (entry) => {
-    const line = `${JSON.stringify({ ts: new Date().toISOString(), pid: process.pid, ...entry })}\n`;
-    fs.promises.mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
-      .then(() => fs.promises.appendFile(file, line, { mode: 0o600 }))
-      .catch(() => {});
+    const ts = new Date().toISOString();
+    const line = `${JSON.stringify({ ts, pid: process.pid, ...entry })}\n`;
+    const destination = partitionByDay ? `${file.replace(/\.jsonl$/, "")}-${ts.slice(0, 10)}.jsonl` : file;
+    fs.promises.mkdir(path.dirname(destination), { recursive: true, mode: 0o700 })
+      .then(() => fs.promises.appendFile(destination, line, { mode: 0o600 }))
+      .catch(() => { if (warning) console.error(warning); });
   };
 }
 
@@ -633,7 +635,10 @@ async function main() {
     env: { ...process.env, ANTHROPIC_BASE_URL: baseURL, ANTHROPIC_AUTH_TOKEN: "", CLAUDE_CODE_OAUTH_TOKEN: "" },
   });
   if (startupHost === "fallback") {
-    const log = failoverLog(logFile.replace(/\.jsonl$/, "") + "-starts.jsonl");
+    const log = failoverLog(process.env.CLIPROXY_FAILOVER_STARTS_LOG ||
+      path.join(instanceOps, "runtime/fleet/failover-starts.jsonl"), {
+      partitionByDay: true, warning: "Unable to log the Claude fallback start.",
+    });
     child.once("spawn", () => log({ event: "fallback_start", child_pid: child.pid }));
   }
 

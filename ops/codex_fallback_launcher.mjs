@@ -86,7 +86,8 @@ function parseProxyURL(value) {
 }
 
 async function writeLaunchLog(entry) {
-  const line = JSON.stringify({ ts: new Date().toISOString(), pid: process.pid, ...entry });
+  const ts = new Date().toISOString();
+  const line = JSON.stringify({ ts, pid: process.pid, ...entry });
   const confirmedStart = entry.event === "fallback_start";
   try {
     const { appendFile, mkdir } = await import("node:fs/promises");
@@ -101,7 +102,9 @@ async function writeLaunchLog(entry) {
     const instanceOps = ops === join(homedir(), "cliproxy-live/ops") ? join(homedir(), "cliproxy/ops") : ops;
     const decisionFile = process.env.CLIPROXY_CODEX_FAILOVER_LOG ||
       join(instanceOps, "runtime/fleet/codex-failover.jsonl");
-    const file = confirmedStart ? decisionFile.replace(/\.jsonl$/, "") + "-starts.jsonl" : decisionFile;
+    const startsBase = process.env.CLIPROXY_CODEX_FAILOVER_STARTS_LOG ||
+      join(instanceOps, "runtime/fleet/codex-failover-starts.jsonl");
+    const file = confirmedStart ? `${startsBase.replace(/\.jsonl$/, "")}-${ts.slice(0, 10)}.jsonl` : decisionFile;
     await mkdir(dirname(file), { recursive: true, mode: 0o700 });
     await appendFile(file, `${line}\n`, { mode: 0o600 });
   } catch {
