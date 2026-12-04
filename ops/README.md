@@ -388,9 +388,11 @@ named with a shared capture ID. Preserve them for inspection. The scheduled
 archive covers `.log` and `.log.gz` files.
 
 After restart, GET `/healthz` includes `request_log_recovery` when the logger
-finds retained spools or unresolved stages. Its `retained_spools_at_startup`
-and `unresolved_stages_at_startup` values are counts from startup. Use the
-startup warnings to locate the artifacts on disk. The response also includes
+finds retained spools or unresolved stages, or cannot read the log directory.
+Its `retained_spools_at_startup` and `unresolved_stages_at_startup` values
+are counts from startup. When `scan_failed_at_startup` is true, the counts
+are unavailable. Use the startup warnings to locate the directory and
+preserved stages on disk. The response also includes
 `request_log_failures` when this process sees a finalization failure. The
 warning includes the request's HTTP status.
 

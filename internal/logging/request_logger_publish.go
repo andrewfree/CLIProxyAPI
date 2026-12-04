@@ -14,6 +14,7 @@ const (
 	maxLogComponentBytes        = 255
 	archiveCollisionSuffixBytes = len(".sha256-") + 64
 	requestLogStagePrefix       = ".request-log-"
+	requestLogStageOwnedLock    = ".lock-v2"
 	closedLogMarker             = "-closed--"
 	captureLogMarker            = "-capture--"
 )
@@ -89,15 +90,29 @@ func createRequestLogStageLock(stage string, acquireLock func(*os.File) error) (
 	}
 	if errLock := acquireLock(owner); errLock != nil {
 		_ = owner.Close()
+		removeInitializingRequestLogStage(stage, initializing)
 		return nil, fmt.Errorf("failed to lock request log stage: %w", errLock)
 	}
 	// Recovery may inspect the stage as soon as MkdirTemp returns. Publish its
-	// lock only after ownership is secured, so recovery cannot win the first lock.
-	if errRename := os.Rename(initializing, filepath.Join(stage, ".lock")); errRename != nil {
+	// versioned lock only after ownership is secured. Older writers publish .lock
+	// before flock, so its presence alone cannot authorize metadata-only cleanup.
+	if errRename := os.Rename(initializing, filepath.Join(stage, requestLogStageOwnedLock)); errRename != nil {
 		_ = owner.Close()
+		removeInitializingRequestLogStage(stage, initializing)
 		return nil, fmt.Errorf("failed to publish request log stage lock: %w", errRename)
 	}
 	return owner, nil
+}
+
+func removeInitializingRequestLogStage(stage, initializing string) {
+	// Remove only this writer's initializer and an empty directory, never bytes
+	// another process may have left alongside it.
+	if errRemove := os.Remove(initializing); errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
+		log.WithError(errRemove).WithField("stage", stage).Warn("failed to remove request log stage initializer")
+	}
+	if errRemove := os.Remove(stage); errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
+		log.WithError(errRemove).WithField("stage", stage).Warn("failed to remove empty request log stage")
+	}
 }
 
 func writeRequestLogTarget(dir, target string) error {
@@ -190,7 +205,7 @@ func retainIncompleteRequestLog(owner *os.File, dir, stage, source, filename str
 }
 
 func cleanRequestLogStage(owner *os.File, stage string) {
-	for _, name := range []string{"target", ".lock", ""} {
+	for _, name := range []string{"target", ".lock", requestLogStageOwnedLock, ""} {
 		if name == ".lock" {
 			_ = owner.Close()
 		}
@@ -200,13 +215,15 @@ func cleanRequestLogStage(owner *os.File, stage string) {
 	}
 }
 
-func recoverRequestLogStages(dir string) (spools, unresolvedStages int) {
+func recoverRequestLogStages(dir string) RequestLogRecoveryStatus {
+	var status RequestLogRecoveryStatus
 	entries, errRead := os.ReadDir(dir)
 	if errRead != nil {
 		if !errors.Is(errRead, os.ErrNotExist) {
+			status.ScanFailedAtStartup = true
 			log.WithError(errRead).WithField("directory", dir).Warn("failed to inspect request log stages")
 		}
-		return 0, 0
+		return status
 	}
 	for _, entry := range entries {
 		name := entry.Name()
@@ -219,22 +236,35 @@ func recoverRequestLogStages(dir string) (spools, unresolvedStages int) {
 				log.WithField("stage", stage).Warn("unidentified request log stage from an older writer; preserving it for inspection")
 			}
 			if _, errStat := os.Lstat(stage); !errors.Is(errStat, os.ErrNotExist) {
-				unresolvedStages++
+				status.UnresolvedStagesAtStartup++
+				log.WithField("stage", stage).Warn("unresolved request log stage at startup; preserving it for inspection")
 			}
 		case strings.HasPrefix(name, "request-log-parts-"),
 			strings.HasPrefix(name, "request-body-") && strings.HasSuffix(name, ".tmp"),
 			strings.HasPrefix(name, "response-body-") && strings.HasSuffix(name, ".tmp"):
-			spools++
+			status.RetainedSpoolsAtStartup++
 		}
 	}
-	if spools > 0 {
-		log.WithFields(log.Fields{"directory": dir, "count": spools}).Warn("request log body spools found at startup; preserving them for inspection")
+	if status.RetainedSpoolsAtStartup > 0 {
+		log.WithFields(log.Fields{"directory": dir, "count": status.RetainedSpoolsAtStartup}).Warn("request log body spools found at startup; preserving them for inspection")
 	}
-	return spools, unresolvedStages
+	return status
 }
 
 func recoverRequestLogStage(dir, stage string) {
-	owner, errOpen := os.OpenFile(filepath.Join(stage, ".lock"), os.O_RDWR, 0600)
+	ready := filepath.Join(stage, "ready")
+	writing := filepath.Join(stage, "writing")
+	lockName := requestLogStageOwnedLock
+	owner, errOpen := os.OpenFile(filepath.Join(stage, lockName), os.O_RDWR, 0600)
+	if errors.Is(errOpen, os.ErrNotExist) {
+		// A #60 writer can be about to take its nonblocking flock. Wait
+		// for evidence it has acquired ownership before trying its lock.
+		if !isRegularRequestLogStageFile(ready) && !isRegularRequestLogStageFile(writing) {
+			return
+		}
+		lockName = ".lock"
+		owner, errOpen = os.OpenFile(filepath.Join(stage, lockName), os.O_RDWR, 0600)
+	}
 	if errOpen != nil {
 		if !errors.Is(errOpen, os.ErrNotExist) {
 			log.WithError(errOpen).WithField("stage", stage).Warn("could not open request log stage for recovery")
@@ -247,8 +277,6 @@ func recoverRequestLogStage(dir, stage string) {
 	}
 	target, errTarget := os.ReadFile(filepath.Join(stage, "target"))
 	filename := string(target)
-	ready := filepath.Join(stage, "ready")
-	writing := filepath.Join(stage, "writing")
 	if !validRequestLogName(filename) {
 		filename = "recovered.log"
 	}
@@ -277,15 +305,24 @@ func recoverRequestLogStage(dir, stage string) {
 			Warn("found an incomplete request log at startup")
 		return
 	}
+	if lockName != requestLogStageOwnedLock {
+		// Only the v2 handshake authorizes metadata-only cleanup.
+		return
+	}
 	entries, errRead := os.ReadDir(stage)
 	if errRead != nil {
 		log.WithError(errRead).WithField("stage", stage).Warn("could not inspect request log stage metadata")
 		return
 	}
 	for _, entry := range entries {
-		if !entry.Type().IsRegular() || entry.Name() != ".lock" && entry.Name() != "target" {
+		if !entry.Type().IsRegular() || entry.Name() != requestLogStageOwnedLock && entry.Name() != "target" {
 			return
 		}
 	}
 	cleanRequestLogStage(owner, stage)
+}
+
+func isRegularRequestLogStageFile(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular()
 }

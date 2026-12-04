@@ -148,10 +148,11 @@ type StreamingLogDropReporter interface {
 	RecordDroppedChunks(chunks, byteCount uint64)
 }
 
-// RequestLogRecoveryStatus describes files still needing inspection after startup recovery.
+// RequestLogRecoveryStatus describes the startup scan and files still needing inspection.
 type RequestLogRecoveryStatus struct {
-	RetainedSpoolsAtStartup   int `json:"retained_spools_at_startup"`
-	UnresolvedStagesAtStartup int `json:"unresolved_stages_at_startup"`
+	RetainedSpoolsAtStartup   int  `json:"retained_spools_at_startup"`
+	UnresolvedStagesAtStartup int  `json:"unresolved_stages_at_startup"`
+	ScanFailedAtStartup       bool `json:"scan_failed_at_startup,omitempty"`
 }
 
 // FileRequestLogger implements RequestLogger using file-based storage.
@@ -189,16 +190,13 @@ func NewFileRequestLogger(enabled bool, logsDir string, configDir string, errorL
 			logsDir = filepath.Join(configDir, logsDir)
 		}
 	}
-	spools, stages := recoverRequestLogStages(logsDir)
+	recoveryStatus := recoverRequestLogStages(logsDir)
 	return &FileRequestLogger{
 		enabled:           enabled,
 		logsDir:           logsDir,
 		errorLogsMaxFiles: errorLogsMaxFiles,
 		homeEnabled:       false,
-		recoveryStatus: RequestLogRecoveryStatus{
-			RetainedSpoolsAtStartup:   spools,
-			UnresolvedStagesAtStartup: stages,
-		},
+		recoveryStatus:    recoveryStatus,
 	}
 }
 
