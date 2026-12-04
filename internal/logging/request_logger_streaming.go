@@ -63,7 +63,8 @@ type FileStreamingLogWriter struct {
 	// statusWritten indicates whether a non-zero status was recorded.
 	statusWritten bool
 
-	incomplete bool
+	incomplete        bool
+	requestIncomplete bool
 
 	// responseHeaders stores the response headers.
 	responseHeaders map[string][]string
@@ -248,7 +249,7 @@ func (w *FileStreamingLogWriter) Close() error {
 
 	filename := w.logFilename
 	chunks, _ := w.drops.Counts()
-	if spoolErr != nil || chunks > 0 || w.incomplete {
+	if spoolErr != nil || chunks > 0 || w.incomplete || w.requestIncomplete {
 		filename = incompleteLogName(filename)
 	}
 	path, errPublish := writeClosedRequestLog(w.logsDir, filename, func(logFile *os.File) error {
@@ -265,6 +266,11 @@ func (w *FileStreamingLogWriter) Close() error {
 // MarkIncomplete keeps an interrupted response out of the closed-log namespace.
 func (w *FileStreamingLogWriter) MarkIncomplete() {
 	w.incomplete = true
+}
+
+// MarkRequestBodyIncomplete marks capture quality without implying the response was interrupted.
+func (w *FileStreamingLogWriter) MarkRequestBodyIncomplete() {
+	w.requestIncomplete = true
 }
 
 // SetCapturedRequestBody replaces the request snapshot used for final assembly.

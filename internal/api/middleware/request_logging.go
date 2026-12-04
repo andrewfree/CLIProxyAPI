@@ -336,7 +336,7 @@ func (c *deferredRequestBodyCapture) Bytes() ([]byte, string, error) {
 		}
 		marker += requestBodyReadFailedMarker
 	}
-	return body, marker, errors.Join(errCapture, c.readErr)
+	return body, marker, errCapture
 }
 
 func (c *deferredRequestBodyCapture) isComplete() bool {

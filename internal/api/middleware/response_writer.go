@@ -446,13 +446,7 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) (finalizeErr error) {
 
 	if w.isStreaming && w.streamWriter != nil {
 		w.drainStreamingChunks()
-		if w.requestInfo.requestBodyReadError() != nil {
-			w.markStreamLogIncomplete()
-			if writer, ok := w.streamWriter.(interface{ SetCapturedRequestBody([]byte) }); ok {
-				body, _ := w.extractRequestBody(c)
-				writer.SetCapturedRequestBody(body)
-			}
-		}
+		errCapture := w.finishStreamingRequestBody(c)
 
 		if chunks, byteCount := w.streamLogDrops.Counts(); chunks > 0 {
 			if writer, ok := w.streamWriter.(logging.StreamingLogDropReporter); ok {
@@ -484,11 +478,11 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) (finalizeErr error) {
 			var errMerge error
 			apiRequest, errMerge = mergeFileBodySource(apiRequest, apiRequestSource)
 			if errMerge != nil {
-				return w.finishIncompleteStreamLog(errMerge)
+				return w.finishIncompleteStreamLog(errors.Join(errCapture, errMerge))
 			}
 			apiResponse, errMerge = mergeFileBodySource(apiResponse, apiResponseSource)
 			if errMerge != nil {
-				return w.finishIncompleteStreamLog(errMerge)
+				return w.finishIncompleteStreamLog(errors.Join(errCapture, errMerge))
 			}
 			if len(apiRequest) > 0 {
 				_ = w.streamWriter.WriteAPIRequest(apiRequest)
@@ -501,7 +495,7 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) (finalizeErr error) {
 		var errMerge error
 		apiWebsocketTimeline, errMerge = mergeFileBodySource(apiWebsocketTimeline, apiWebsocketTimelineSource)
 		if errMerge != nil {
-			return w.finishIncompleteStreamLog(errMerge)
+			return w.finishIncompleteStreamLog(errors.Join(errCapture, errMerge))
 		}
 		if len(apiWebsocketTimeline) > 0 {
 			_ = w.streamWriter.WriteAPIWebsocketTimeline(apiWebsocketTimeline)
@@ -514,7 +508,7 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) (finalizeErr error) {
 		}
 		errClose := w.streamWriter.Close()
 		w.streamWriter = nil
-		return errors.Join(w.requestInfo.requestBodyReadError(), errClose)
+		return errors.Join(errCapture, errClose)
 	}
 
 	apiRequest := w.extractAPIRequest(c)
@@ -533,8 +527,34 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) (finalizeErr error) {
 	if websocketInterrupted {
 		websocketTimeline = append(websocketTimeline, "\n[RESPONSE WEBSOCKET INTERRUPTED]\n"...)
 	}
-	errLog := w.logRequest(requestBody, finalStatusCode, w.cloneHeaders(), w.extractResponseBody(c), websocketTimeline, websocketTimelineSource, apiRequest, apiRequestSource, apiResponse, apiResponseSource, w.extractAPIWebsocketTimeline(c), apiWebsocketTimelineSource, w.extractAPIResponseTimestamp(c), slicesAPIResponseError, forceLog, errCapture != nil || websocketInterrupted)
+	incomplete := errCapture != nil || w.requestInfo.requestBodyReadError() != nil || websocketInterrupted
+	errLog := w.logRequest(requestBody, finalStatusCode, w.cloneHeaders(), w.extractResponseBody(c), websocketTimeline, websocketTimelineSource, apiRequest, apiRequestSource, apiResponse, apiResponseSource, w.extractAPIWebsocketTimeline(c), apiWebsocketTimelineSource, w.extractAPIResponseTimestamp(c), slicesAPIResponseError, forceLog, incomplete)
 	return errors.Join(errCapture, errLog)
+}
+
+func (w *ResponseWriterWrapper) finishStreamingRequestBody(c *gin.Context) error {
+	info := w.requestInfo
+	if info == nil {
+		return nil
+	}
+	capture := info.deferredBodyCapture
+	readFailed := info.requestBodyReadError() != nil
+	if !readFailed && (capture == nil || capture.skipCapture || capture.bytesRead == 0 || len(info.Body) > 0) {
+		return nil
+	}
+
+	body, errCapture := w.extractRequestBody(c)
+	if readFailed || !capture.isComplete() || errCapture != nil {
+		if writer, ok := w.streamWriter.(interface{ MarkRequestBodyIncomplete() }); ok {
+			writer.MarkRequestBodyIncomplete()
+		} else {
+			w.markStreamLogIncomplete()
+		}
+	}
+	if writer, ok := w.streamWriter.(interface{ SetCapturedRequestBody([]byte) }); ok && len(body) > 0 {
+		writer.SetCapturedRequestBody(body)
+	}
+	return errCapture
 }
 
 func (w *ResponseWriterWrapper) finishIncompleteStreamLog(err error) error {
@@ -698,7 +718,7 @@ func (w *ResponseWriterWrapper) extractRequestBody(c *gin.Context) ([]byte, erro
 		body = override
 	}
 	if info.bodyReadErr != nil {
-		return appendRequestBodyMarker(body, requestBodyReadFailedMarker), info.bodyReadErr
+		return appendRequestBodyMarker(body, requestBodyReadFailedMarker), nil
 	}
 	capture := info.deferredBodyCapture
 	if capture == nil || (len(body) > 0 && capture.readErr == nil) {
