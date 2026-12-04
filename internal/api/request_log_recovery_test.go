@@ -1,0 +1,44 @@
+package api
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+)
+
+func TestHealthzReportsRetainedRequestLogRecoveryArtifacts(t *testing.T) {
+	dir := t.TempDir()
+	fixtures := []string{"request-body-fixture.tmp", ".request-log-older-format.tmp", "complete.log"}
+	for _, name := range fixtures {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("retained"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := NewServer(&config.Config{}, nil, nil, "", WithRequestLoggerFactory(func(*config.Config, string) logging.RequestLogger {
+		return logging.NewFileRequestLogger(true, dir, "", 0)
+	}))
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("health status = %d", response.Code)
+	}
+	recovery := ojson.GetBytesNoCopy(response.Body.Bytes(), "request_log_recovery")
+	if recovery.Get("retained_spools_at_startup").Int() != 1 || recovery.Get("unresolved_stages_at_startup").Int() != 1 {
+		t.Fatalf("recovery status = %s", recovery.String())
+	}
+	if strings.Contains(response.Body.String(), "fixture.tmp") || strings.Contains(response.Body.String(), dir) {
+		t.Fatalf("public health leaked local artifact paths: %s", response.Body.String())
+	}
+	for _, name := range fixtures {
+		if data, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(data) != "retained" {
+			t.Errorf("artifact %s = %q, %v", name, data, err)
+		}
+	}
+}
