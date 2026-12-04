@@ -216,7 +216,7 @@ func (l *FileRequestLogger) LogStreamingRequest(url, method string, headers map[
 	if l.homeEnabled {
 		client := currentHomeRequestLogClient()
 		if client == nil || !client.HeartbeatOK() {
-			return &NoOpStreamingLogWriter{}, nil
+			return &unavailableHomeStreamingLogWriter{}, nil
 		}
 		return newHomeStreamingLogWriter(url, method, headers, body, requestID), nil
 	}

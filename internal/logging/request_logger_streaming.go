@@ -278,6 +278,16 @@ func (w *FileStreamingLogWriter) SetCapturedRequestBody(body []byte) {
 	w.capturedRequestBody = body
 }
 
+// AppendCapturedRequestBodyMarker keeps the staged request when its source cannot be reread.
+func (w *FileStreamingLogWriter) AppendCapturedRequestBodyMarker(marker string) error {
+	body, errRead := os.ReadFile(w.requestBodyPath)
+	if errRead != nil {
+		return fmt.Errorf("reread staged request body: %w", errRead)
+	}
+	w.capturedRequestBody = bytes.Join([][]byte{body, []byte(marker)}, []byte("\n"))
+	return nil
+}
+
 // Discard stops the streaming writer and removes temporary files without creating a final log file.
 func (w *FileStreamingLogWriter) Discard() error {
 	if w == nil {

@@ -26,6 +26,7 @@ const (
 	maxErrorOnlyCapturedRequestBodyBytes       int64  = 1 << 20  // 1 MiB
 	maxDeferredErrorRequestBodyBytes           int64  = 32 << 20 // 32 MiB
 	maxCapturedZstdWindowBytes                        = 8 << 20  // 8 MiB: covers every zstd level up to 19
+	requestBodyCaptureFailedMarker             string = "[REQUEST BODY CAPTURE FAILED]"
 	authenticatedRequestBodyCapturerContextKey string = "CPA_AUTHENTICATED_REQUEST_BODY_CAPTURER"
 )
 
@@ -328,7 +329,7 @@ func (c *deferredRequestBodyCapture) Bytes() ([]byte, string, error) {
 		if marker != "" {
 			marker += "\n"
 		}
-		marker += "[REQUEST BODY CAPTURE FAILED]"
+		marker += requestBodyCaptureFailedMarker
 	}
 	if c.readErr != nil {
 		if marker != "" {
@@ -467,14 +468,37 @@ func captureRequestInfoBody(c *gin.Context, info *RequestInfo) error {
 	if c == nil || c.Request == nil || c.Request.Body == nil || info == nil {
 		return nil
 	}
+	capture := info.deferredBodyCapture
+	var previouslyRead int64
+	if capture != nil && !capture.skipCapture {
+		previouslyRead = capture.bytesRead
+	}
 	bodyBytes, errRead := io.ReadAll(c.Request.Body)
+	logBody := bodyBytes
+	if previouslyRead > 0 {
+		// Deferred capture also saw the eager read. Use only its earlier prefix.
+		captured, _, errCapture := capture.Bytes()
+		prefix := captured[:min(int64(len(captured)), previouslyRead)]
+		logBody = append(prefix, bodyBytes...)
+		info.eagerCaptureErr = errCapture
+		if int64(len(prefix)) < previouslyRead {
+			info.eagerCaptureMarker = fmt.Sprintf("[REQUEST BODY CAPTURE INCOMPLETE: captured %d of %d bytes read before eager capture]", len(prefix), previouslyRead)
+		}
+	}
+	if info.eagerCaptureErr != nil {
+		if info.eagerCaptureMarker != "" {
+			info.eagerCaptureMarker += "\n"
+		}
+		info.eagerCaptureMarker += requestBodyCaptureFailedMarker
+	}
 	// The decoded body is bounded even when no max-request-body-bytes is configured:
 	// a small zstd body can expand to gigabytes.
 	maxBytes := c.GetInt64("maxRequestBodyBytes")
 	if maxBytes <= 0 || maxBytes > maxDeferredErrorRequestBodyBytes {
 		maxBytes = maxDeferredErrorRequestBodyBytes
 	}
-	info.Body = decodeCapturedRequestBodyForLogWithLimit(bodyBytes, c.Request.Header.Get("Content-Encoding"), maxBytes)
+	info.Body = decodeCapturedRequestBodyForLogWithLimit(logBody, c.Request.Header.Get("Content-Encoding"), maxBytes)
+	info.bodyReadEagerly = true
 	if errRead != nil {
 		info.bodyReadErr = errRead
 		return errRead
