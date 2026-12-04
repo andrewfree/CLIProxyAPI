@@ -52,6 +52,21 @@ class FleetHeartbeatTests(unittest.TestCase):
         snapshot = {"checked_at": checked_at, "last_notification": notification}
         (self.mac / "health.json").write_text(json.dumps(snapshot), encoding="utf-8")
 
+    def test_historical_monitor_notification_does_not_fail_a_healthy_relay(self):
+        for status in ("not-sent", "unconfirmed", "attempting", None):
+            with self.subTest(status=status):
+                self.write_snapshot(NOW)
+                health = heartbeat.read_state(self.mac / "health.json", {})
+                health["last_notification"] = {"at": "2026-01-01T00:00:00Z", "status": status}
+                heartbeat.write_state(self.mac / "health.json", health)
+                heartbeat.write_state(self.mac / "heartbeat-watch.json",
+                                      {"notification_failed_at": OLD})
+                self.assertEqual(heartbeat.relay(self.mac), 0)
+                self.assertEqual(heartbeat.mint_status(self.mint, NOW)["checked_at"], NOW)
+                self.assertEqual(heartbeat.read_state(self.mac / "heartbeat-watch.json", {})[
+                    "notification_failed_at"], OLD)
+        self.send.assert_not_called()
+
     def test_fresh_snapshots_cannot_hide_sustained_notification_failure(self):
         for step in range(6):
             self.now = NOW + step * heartbeat.POLL_INTERVAL
@@ -60,7 +75,7 @@ class FleetHeartbeatTests(unittest.TestCase):
         self.desktop.assert_called_once()
         self.assertIn("notification delivery", self.desktop.call_args.args[0][-1])
         self.send.assert_not_called()
-        self.assertEqual(heartbeat.relay(self.mac), 1)
+        self.assertEqual(heartbeat.relay(self.mac), 0)
         self.desktop.assert_called_once()
 
         self.write_snapshot(self.now, notification={"at": self.now, "status": "sent"})

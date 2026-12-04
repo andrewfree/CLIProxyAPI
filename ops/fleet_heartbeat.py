@@ -276,11 +276,11 @@ def check_heartbeat(runtime, now):
     stale = now - max(snapshot or first_seen, awake) > MAX_AGE and status != "fresh"
     if not stale:
         if receipt.get("status") == "pending":
-            return max(deliver_alert(receipt_path, receipt, peer_failed), int(delivery_failed))
-        return int(peer_failed or delivery_failed)
+            return deliver_alert(receipt_path, receipt, peer_failed)
+        return int(peer_failed)
     if receipt.get("episode") == episode:
         if receipt_status == "acknowledged":
-            return int(peer_failed or delivery_failed)
+            return int(peer_failed)
         if receipt_status == "exhausted":
             return 1
     else:
@@ -292,7 +292,7 @@ def check_heartbeat(runtime, now):
         peer_text = " The heartbeat check could not reach or validate its Mint peer." if peer_failed else ""
         message = "CLIProxy fleet monitor heartbeat was detected stale. " + age_text + peer_text
         receipt = {"episode": episode, "status": "pending", "message": message, "attempts": 0}
-    return max(deliver_alert(receipt_path, receipt, peer_failed), int(delivery_failed))
+    return deliver_alert(receipt_path, receipt, peer_failed)
 
 
 def deliver_alert(receipt_path, receipt, peer_failed):

@@ -797,7 +797,9 @@ It also warns once after 20 awake minutes of unsuccessful or unconfirmed
 monitor notification delivery, even while monitor snapshots remain fresh.
 A confirmed successful monitor delivery rearms that warning. This watches
 the monitor's recorded delivery outcomes; it does not test an idle Text Me
-service before a notification is attempted.
+service before a notification is attempted. These monitor delivery warnings
+do not fail the relay's exit status. Relay state, wake-time, Mint sync and
+the relay's own pending text still determine that status.
 Its observations and current delivery receipt are in
 `ops/runtime/fleet/heartbeat-watch.json` and
 `ops/runtime/fleet/heartbeat-alert.json` under the instance root.
@@ -807,7 +809,8 @@ the monitor. A powered-off, hung, logged-out or sleeping M5 cannot run this
 watcher or show its desktop warnings. Nothing independently checks whether
 the relay itself is loaded and syncing. Mint's `synced_at` could support a
 separately approved remote watchdog with an independent notification path;
-that service and its delivery setup are outside this installation.
+Backlog TASK-224 tracks the Mint watchdog. Andrew owns the choice of an
+independent delivery channel and approval for its live activation.
 
 After live approval, run this block from the source checkout on the M5
 at the merged commit. The preflight checks the committed plist and Text Me
@@ -815,13 +818,17 @@ before shipping. It verifies the Mint helper and shipped plist before
 replacing a loaded LaunchAgent. Immediately before bootstrap it requires a
 loaded monitor and a snapshot at most ten minutes old. Clear any maintenance
 hold after confirming a fresh snapshot, or wait for it to expire before install.
-Failure cleanup is armed before shipping the M5 bundle so every later failure
-disables and unloads the unqualified relay.
+Before shipping, the block saves the installed watcher inputs and previous
+bundle manifest in a private recovery directory under the instance runtime.
+If ship fails with those watcher inputs unchanged, the previously loaded
+watcher stays enabled and loaded. Changed or unverified inputs, or a failure
+after LaunchAgent replacement begins, disable and unload the unqualified
+relay. Keep the printed recovery directory for diagnosis and rollback.
 
 ```bash
 bash <<'BASH'
 set -euo pipefail
-commit=$(git rev-parse HEAD)
+commit=${HEARTBEAT_COMMIT:-$(git rev-parse HEAD)}
 mint=olerever@mint
 ssh_opts=(-o BatchMode=yes -o ConnectTimeout=5 -o HostKeyAlias=mint.local -o StrictHostKeyChecking=yes)
 label=com.rever.cliproxy-fleet-heartbeat
@@ -830,11 +837,28 @@ domain="gui/$(id -u)"
 job="$domain/$label"
 bundle="$HOME/cliproxy-live/ops"
 runtime="$HOME/cliproxy/ops/runtime/fleet"
-stage=$(mktemp -d)
+umask 077
+mkdir -p "$runtime"
+recovery=$(mktemp -d "$runtime/heartbeat-install.XXXXXXXX")
+printf 'Heartbeat recovery directory: %s\n' "$recovery"
+stage="$recovery/stage"
+mkdir "$stage"
 qualification_pending=0
+ship_pending=0
+previous_loaded=0
 
 cleanup() {
   status=$?
+  if [ "$ship_pending" -eq 1 ] && [ "$qualification_pending" -eq 0 ]; then
+    if [ "$previous_loaded" -eq 1 ] &&
+       cmp -s "$recovery/fleet_heartbeat.py" "$bundle/fleet_heartbeat.py" &&
+       cmp -s "$recovery/$label.plist" "$bundle/$label.plist" &&
+       cmp -s "$recovery/installed.plist" "$agent"; then
+      printf 'Ship stopped with watcher inputs unchanged. Preserving the previous loaded watcher.\n' >&2
+    else
+      qualification_pending=1
+    fi
+  fi
   if [ "$qualification_pending" -eq 1 ]; then
     printf 'Heartbeat qualification failed. Disabling and unloading the relay.\n' >&2
     launchctl disable "$job" || printf 'Could not disable %s\n' "$job" >&2
@@ -860,6 +884,23 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 \
   --output /dev/null http://127.0.0.1:8787/health
 python3 ops/fleetctl.py ship --host m5 --commit "$commit" --dry-run
 
+for name in fleet_heartbeat.py "$label.plist" bundle-manifest.json; do
+  if [ -f "$bundle/$name" ]; then
+    cp -p "$bundle/$name" "$recovery/$name"
+  fi
+done
+if launchctl print "$job" > "$recovery/previous-job.txt" 2>&1; then
+  previous_loaded=1
+  # A loaded watcher must have readable recovery inputs before any ship.
+  cp -p "$agent" "$recovery/installed.plist"
+  test -f "$recovery/fleet_heartbeat.py"
+  test -f "$recovery/$label.plist"
+  test -f "$recovery/bundle-manifest.json"
+else
+  status=$?
+  [ "$status" -eq 113 ] || exit "$status"
+fi
+
 git show "${commit}:ops/fleet_heartbeat.py" > "$stage/fleet_heartbeat.py"
 helper_digest=$(shasum -a 256 < "$stage/fleet_heartbeat.py")
 helper_digest=${helper_digest%% *}
@@ -877,9 +918,10 @@ mv -f "$staged" "$target/fleet_heartbeat.py"
 mint_watch='/usr/bin/python3 -I -B ~/.local/lib/cliproxy-fleet-heartbeat/fleet_heartbeat.py watch'
 ssh -n "${ssh_opts[@]}" "$mint" "$mint_watch" >/dev/null
 
-qualification_pending=1
+ship_pending=1
 python3 ops/fleetctl.py ship --host m5 --commit "$commit" --apply
 plutil -lint "$bundle/$label.plist"
+qualification_pending=1
 if launchctl print "$job" >/dev/null 2>&1; then
   launchctl bootout "$job"
 else
@@ -945,13 +987,48 @@ if (record["status"] != "fresh" or type(synced_at) is not int
 print("First relay exit 0. Mint sync and snapshot verified.", synced_at, snapshot)
 ' "$started" "$before_sync" "$before_snapshot"
 qualification_pending=0
+ship_pending=0
 BASH
 ```
 
 The verification allows up to 60 seconds of clock skew and requires a new
 Mint sync after the previous relay was unloaded. If qualification fails, the
-block disables and unloads the new relay. Keep the M5 and Mint receipts
-private for diagnosis. Resolve any cleanup error before re-enabling the job.
+block disables and unloads the new relay. Keep the recovery directory and M5
+and Mint receipts private for diagnosis. Resolve any cleanup error before
+re-enabling the job. The block preserves the watch state, alert receipt,
+maintenance hold and Mint mirror; do not remove them to force qualification.
+
+After fixing the failure, rerun the full installation block from the same
+clean, reviewed checkout to resume the candidate and repeat all qualification
+checks. Do not just enable the failed job. To restore the previous bundle
+instead, obtain rollback approval for that bundle and read its exact commit
+from the saved manifest. Use the printed recovery directory, not a guessed
+path:
+
+```bash
+recovery='/paste/the/printed/heartbeat-install.directory'
+HEARTBEAT_COMMIT=$(/usr/bin/python3 -I -B - "$recovery/bundle-manifest.json" <<'PY'
+import json
+from pathlib import Path
+import re
+import sys
+
+commit = json.loads(Path(sys.argv[1]).read_text())["commit"]
+if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40,64}", commit):
+    sys.exit("Recovery manifest has no valid previous commit. Keep the relay disabled.")
+print(commit)
+PY
+) && export HEARTBEAT_COMMIT
+```
+
+Confirm that command succeeded, then rerun the full installation block above
+in that shell. It ships `HEARTBEAT_COMMIT`, restores the matching Mint helper
+and plist, and requires first-run exit 0 plus a new fresh Mint sync. Run
+`unset HEARTBEAT_COMMIT` afterward. This restores the whole ops bundle, so
+include any intervening ops changes in the rollback approval. If there is no
+saved manifest, stop and select a previously reviewed bundle through the
+normal approval process. A failed rollback also leaves the relay disabled
+until the normal qualification succeeds.
 
 For a separately approved one-text drill, start with no maintenance hold,
 unload only the monitor, and leave the heartbeat loaded. Verify the received
