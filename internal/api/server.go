@@ -43,7 +43,8 @@ type Server struct {
 	engine *gin.Engine
 
 	// server is the underlying HTTP server.
-	server *http.Server
+	server                     *http.Server
+	responsesWebsocketShutdown responsesWebsocketShutdown
 
 	// muxBaseListener is the shared TCP listener used to serve both HTTP and Redis protocol traffic.
 	listenerMu      sync.Mutex
@@ -269,7 +270,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	// Create HTTP server
 	s.server = &http.Server{
 		Addr:              fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
-		Handler:           wrapUnconsumedRequestBodyHandler(engine),
+		Handler:           s.responsesWebsocketShutdown.wrap(wrapUnconsumedRequestBodyHandler(engine)),
 		ReadHeaderTimeout: muxSniffDeadline,
 	}
 
@@ -446,16 +447,25 @@ func (s *Server) Stop(ctx context.Context) error {
 	}
 
 	var errCloseServer error
+	s.responsesWebsocketShutdown.beginDrain()
 	if s.server != nil {
 		if ctx != nil && ctx.Err() == nil {
 			drainCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			errDrain := s.server.Shutdown(drainCtx)
+			httpDrained := make(chan error, 1)
+			go func() { httpDrained <- s.server.Shutdown(drainCtx) }()
+			errWebsocketDrain := s.responsesWebsocketShutdown.drain(drainCtx)
+			errDrain := <-httpDrained
+			if errDrain == nil {
+				errDrain = errWebsocketDrain
+			}
 			cancel()
 			if errDrain != nil {
 				log.WithError(errDrain).Warn("HTTP shutdown drain did not finish; closing active connections")
+				s.responsesWebsocketShutdown.forceClose()
 				errCloseServer = s.server.Close()
 			}
 		} else {
+			s.responsesWebsocketShutdown.forceClose()
 			errCloseServer = s.server.Close()
 		}
 		if errors.Is(errCloseServer, http.ErrServerClosed) || errors.Is(errCloseServer, net.ErrClosed) {

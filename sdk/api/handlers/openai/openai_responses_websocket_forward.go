@@ -54,6 +54,8 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 	// local-interrupt window; completed stays success-only for stream
 	// completion bookkeeping.
 	turnEnded := false
+	draining := responsesWebsocketDraining(c.Request.Context())
+	shutdownRequested := false
 	responseStarted := false
 	completedOutput := []byte("[]")
 	completedResponseID := ""
@@ -123,6 +125,13 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 
 	for {
 		select {
+		case <-draining:
+			draining = nil
+			shutdownRequested = true
+			if turnEnded {
+				cancel(nil)
+				return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, nil
+			}
 		case interruptPayload := <-localFrames:
 			if turnEnded {
 				// The frame was claimed before the terminal payload landed, so
@@ -321,6 +330,10 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 					)
 					cancel(errWrite)
 					return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, errWrite
+				}
+				if turnEnded && (shutdownRequested || responsesWebsocketIsDraining(c.Request.Context())) {
+					cancel(nil)
+					return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, nil
 				}
 			}
 		}

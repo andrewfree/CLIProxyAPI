@@ -418,6 +418,12 @@ func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurn(c *gin.Co
 // response events back as JSON websocket text messages. `response.interrupt`
 // is forwarded to the current Codex upstream socket without starting a new turn.
 func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+	requestCtx := c.Request.Context()
+	defer func() {
+		if errors.Is(context.Cause(requestCtx), ErrResponsesWebsocketShutdown) {
+			c.Set(logging.RequestLogInterruptedContextKey, true)
+		}
+	}()
 	upgrader := responsesWebsocketUpgrader
 	upgrader.EnableCompression = responsesWebsocketCompressionEnabled.Load()
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, websocketUpgradeHeaders(c.Request))
@@ -609,6 +615,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	}
 
 	for {
+		if responsesWebsocketIsDraining(socketCtx) {
+			return
+		}
 		var msgType int
 		var payload []byte
 		var msgEpoch uint64
@@ -630,6 +639,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			}
 		case <-socketCtx.Done():
 			errReadMessage = context.Cause(socketCtx)
+		case <-responsesWebsocketDraining(socketCtx):
+			return
 		}
 		if errReadMessage != nil && errors.Is(errReadMessage, context.Canceled) {
 			return

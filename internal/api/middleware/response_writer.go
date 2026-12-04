@@ -503,7 +503,14 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) (finalizeErr error) {
 			apiResponse = deferredResponse
 		}
 	}
-	return w.logRequest(w.extractRequestBody(c), finalStatusCode, w.cloneHeaders(), w.extractResponseBody(c), w.extractWebsocketTimeline(c), websocketTimelineSource, apiRequest, apiRequestSource, apiResponse, apiResponseSource, w.extractAPIWebsocketTimeline(c), apiWebsocketTimelineSource, w.extractAPIResponseTimestamp(c), slicesAPIResponseError, forceLog)
+	requestBody, errCapture := w.extractRequestBody(c)
+	websocketInterrupted := c.GetBool(logging.RequestLogInterruptedContextKey)
+	websocketTimeline := w.extractWebsocketTimeline(c)
+	if websocketInterrupted {
+		websocketTimeline = append(websocketTimeline, "\n[RESPONSE WEBSOCKET INTERRUPTED]\n"...)
+	}
+	errLog := w.logRequest(requestBody, finalStatusCode, w.cloneHeaders(), w.extractResponseBody(c), websocketTimeline, websocketTimelineSource, apiRequest, apiRequestSource, apiResponse, apiResponseSource, w.extractAPIWebsocketTimeline(c), apiWebsocketTimelineSource, w.extractAPIResponseTimestamp(c), slicesAPIResponseError, forceLog, errCapture != nil || websocketInterrupted)
+	return errors.Join(errCapture, errLog)
 }
 
 func (w *ResponseWriterWrapper) finishIncompleteStreamLog(err error) error {
@@ -656,24 +663,20 @@ func (w *ResponseWriterWrapper) extractAPIResponseTimestamp(c *gin.Context) time
 	return time.Time{}
 }
 
-func (w *ResponseWriterWrapper) extractRequestBody(c *gin.Context) []byte {
+func (w *ResponseWriterWrapper) extractRequestBody(c *gin.Context) ([]byte, error) {
 	if body := extractBodyOverride(c, requestBodyOverrideContextKey); len(body) > 0 {
-		return body
+		return body, nil
 	}
 	if w.requestInfo == nil {
-		return nil
+		return nil, nil
 	}
 	if len(w.requestInfo.Body) > 0 {
-		return w.requestInfo.Body
+		return w.requestInfo.Body, nil
 	}
 	if w.requestInfo.deferredBodyCapture == nil {
-		return nil
+		return nil, nil
 	}
 	body, statusMarker, errRead := w.requestInfo.deferredBodyCapture.Bytes()
-	if errRead != nil {
-		log.WithError(errRead).Warn("failed to read deferred request body capture")
-		return nil
-	}
 	encoding := ""
 	for key, values := range w.requestInfo.Headers {
 		if strings.EqualFold(key, "Content-Encoding") && len(values) > 0 {
@@ -683,12 +686,12 @@ func (w *ResponseWriterWrapper) extractRequestBody(c *gin.Context) []byte {
 	}
 	body = decodeCapturedRequestBodyForLogWithLimit(body, encoding, maxDeferredErrorRequestBodyBytes)
 	if statusMarker == "" {
-		return body
+		return body, errRead
 	}
 	if len(body) > 0 && !bytes.HasSuffix(body, []byte("\n")) {
 		body = append(body, '\n')
 	}
-	return append(body, statusMarker...)
+	return append(body, statusMarker...), errRead
 }
 
 func (w *ResponseWriterWrapper) extractResponseBody(c *gin.Context) []byte {
@@ -745,7 +748,7 @@ func extractBodyOverride(c *gin.Context, key string) []byte {
 	return nil
 }
 
-func (w *ResponseWriterWrapper) logRequest(requestBody []byte, statusCode int, headers map[string][]string, body, websocketTimeline []byte, websocketTimelineSource *logging.FileBodySource, apiRequestBody []byte, apiRequestSource *logging.FileBodySource, apiResponseBody []byte, apiResponseSource *logging.FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *logging.FileBodySource, apiResponseTimestamp time.Time, apiResponseErrors []*interfaces.ErrorMessage, forceLog bool) error {
+func (w *ResponseWriterWrapper) logRequest(requestBody []byte, statusCode int, headers map[string][]string, body, websocketTimeline []byte, websocketTimelineSource *logging.FileBodySource, apiRequestBody []byte, apiRequestSource *logging.FileBodySource, apiResponseBody []byte, apiResponseSource *logging.FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *logging.FileBodySource, apiResponseTimestamp time.Time, apiResponseErrors []*interfaces.ErrorMessage, forceLog, incomplete bool) error {
 	if w.requestInfo == nil {
 		return nil
 	}
@@ -753,7 +756,11 @@ func (w *ResponseWriterWrapper) logRequest(requestBody []byte, statusCode int, h
 	if loggerWithAllSources, ok := w.logger.(interface {
 		LogRequestWithOptionsAndAllSources(string, string, map[string][]string, []byte, int, map[string][]string, []byte, []byte, *logging.FileBodySource, []byte, *logging.FileBodySource, []byte, *logging.FileBodySource, []byte, *logging.FileBodySource, []*interfaces.ErrorMessage, bool, string, time.Time, time.Time) error
 	}); ok {
-		return loggerWithAllSources.LogRequestWithOptionsAndAllSources(
+		writeLog := loggerWithAllSources.LogRequestWithOptionsAndAllSources
+		if fileLogger, isFileLogger := w.logger.(*logging.FileRequestLogger); incomplete && isFileLogger {
+			writeLog = fileLogger.LogIncompleteRequestWithOptionsAndAllSources
+		}
+		return writeLog(
 			w.requestInfo.URL,
 			w.requestInfo.Method,
 			w.requestInfo.Headers,

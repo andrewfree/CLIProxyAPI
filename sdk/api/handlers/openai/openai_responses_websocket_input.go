@@ -193,6 +193,9 @@ func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelCause
 					continue
 				}
 			}
+			if responsesWebsocketIsDraining(ctx) {
+				continue
+			}
 			message := cliproxyexecutor.WebsocketInput{Payload: payload, Epoch: msgEpoch}
 			select {
 			case input <- message:

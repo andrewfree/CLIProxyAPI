@@ -249,7 +249,7 @@ func (c *deferredRequestBodyCapture) Read(payload []byte) (int, error) {
 			} else if writtenBuf != len(buffered) {
 				c.captureErr = io.ErrShortWrite
 			}
-			c.memBuf.Reset()
+			c.memBuf.Next(writtenBuf)
 			if c.captureErr != nil {
 				if errClose := c.file.Close(); errClose != nil {
 					c.captureErr = fmt.Errorf("%v; close capture file: %w", c.captureErr, errClose)
@@ -311,21 +311,22 @@ func (c *deferredRequestBodyCapture) Bytes() ([]byte, string, error) {
 	if c == nil || c.skipCapture {
 		return nil, "", nil
 	}
-	if errFinish := c.Finish(); errFinish != nil {
-		return nil, "", errFinish
-	}
-	if c.source != nil {
-		body, errBytes := c.source.Bytes()
-		if errBytes != nil {
-			return nil, "", errBytes
-		}
-		return body, c.statusMarker(), nil
-	}
+	errCapture := c.Finish()
 	var body []byte
-	if c.memBuf.Len() > 0 {
-		body = bytes.Clone(c.memBuf.Bytes())
+	if c.source != nil {
+		var errRead error
+		body, errRead = c.source.Bytes()
+		errCapture = errors.Join(errCapture, errRead)
 	}
-	return body, c.statusMarker(), nil
+	body = append(body, c.memBuf.Bytes()...)
+	marker := c.statusMarker()
+	if errCapture != nil {
+		if marker != "" {
+			marker += "\n"
+		}
+		marker += "[REQUEST BODY CAPTURE FAILED]"
+	}
+	return body, marker, errCapture
 }
 
 func (c *deferredRequestBodyCapture) isComplete() bool {
